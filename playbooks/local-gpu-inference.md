@@ -19,7 +19,7 @@ Rules and measured tuning wins for running sovereign, on-premise LLM and media i
 
 ## Speculative decoding and engine selection
 
-- **MoE models (3B active):** Highest single-card chat throughput. `Qwen3.6-35B-A3B` reached 259 tok/s on `hipfire` (`mq4r`) and 155 chat / 535 edit tok/s on `llama.cpp` (`rdna-boosts` + MTP 3 + n-gram). `Inkling 2 Mini` on `Nib` v0.5.0 with DSpark MTP and sparse pages reached 178 to 222 tok/s single-stream (271.5 tok/s aggregate across 2 concurrent slots).
+- **MoE models (3B active):** Highest single-card and dual-card throughput. **Qwen4-35B-A3B abliterated** (55.5B multimodal IQ4_XS) runs live across dual RX 7900 XTXs (48 GB VRAM). On a single card, `Qwen3.6-35B-A3B` reached 259 tok/s on `hipfire` (`mq4r`) and 155 chat / 535 edit tok/s on `llama.cpp` (`rdna-boosts` + MTP 3 + n-gram). `Inkling 2 Mini` abliterated on `Nib` v0.5.0 with DSpark MTP and sparse pages reached 178 to 222 tok/s single-stream (271.5 tok/s aggregate across 2 concurrent slots).
 - **Dense coding models (27B):** Strongest single-card reasoning quality, but prefill-heavy. `hipfire` v0.4.5 with own MTP head tripled prefill speed over `llama.cpp` (2,243 vs 754 tok/s at 21k prompt) and lifted deep-context decode at 100k tokens from 29 to 77 tok/s.
 - **Hybrid Mamba-2 MoE (1M context):** Tiny KV cache footprint (~4 to 5 MiB per 1k tokens) enables 4 x 262k slots on a single 24 to 32 GB card (`Nemotron 3.5 Lightning 30B-A3B`: 190 chat / 720 edit tok/s).
 - **Disaggregated prefill/decode roadmap:** Pairing compute-dense prefill silicon (e.g., 2x Tenstorrent Blackhole p150a targeting ~4,600 to 5,000 tok/s prefill) with bandwidth-dense decode GPUs (RX 7900 XTX at 85 to 272 tok/s) removes the 40 to 110 s agentic TTFT wall.
