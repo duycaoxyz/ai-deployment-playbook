@@ -15,6 +15,21 @@ Every document here reflects rules earned from real production failures and meas
 | [Anti-Slop Writing](playbooks/anti-slop-writing.md) | Enterprise prose quality | Removing contrast tics, puffery, announcement lines, and over-corrected restrained-voice templates |
 | [Security and MCP Hardening](playbooks/security-and-mcp-hardening.md) | Production agent boundaries | OAuth 2.1 PKCE remote MCP, realpath secret denylists, isolated container topology, fail-closed checks |
 
+## Runnable Reference Implementations
+
+Production-pattern Python examples with zero-dependency `unittest` suites:
+
+- **[`examples/hybrid_rag_eval/`](examples/hybrid_rag_eval/):** SQLite FTS5 + 1024-dim cosine vector search with Reciprocal Rank Fusion, degraded FTS-only fallback, explicit refusal gate, and a golden evaluation harness (`eval_harness.py`).
+- **[`examples/ask_the_data_fastapi/`](examples/ask_the_data_fastapi/):** FastAPI tool-calling telemetry analyst (works with Mistral API, `llama.cpp`, or vLLM via `LLM_BASE_URL`), deterministic Python query tools, anomaly/drift flagging, prompt-injection-tagged external snippets, and per-IP sliding-window rate limiting.
+
+```bash
+# Run golden RAG eval gate and unit tests
+cd examples/hybrid_rag_eval && python3 eval_harness.py && python3 -m unittest -v test_hybrid_rag.py
+
+# Run deterministic telemetry tool and rate-limiter tests
+cd examples/ask_the_data_fastapi && python3 -m unittest -v test_ask_the_data.py
+```
+
 ## Runnable tools
 
 Zero-dependency Python 3 CLIs used in automated pre-ship checks:
@@ -29,5 +44,5 @@ python3 tools/site_lint.py path/to/site/
 
 ## Live companion
 
-- Hardware specs, AU/USD pricing, and 33-model verified benchmarks: [ai.duycao.xyz](https://ai.duycao.xyz)
-- Profile overview: [github.com/duycaoxyz](https://github.com/duycaoxyz)
+- Hardware specs, AU/USD pricing, and 38-model verified benchmarks: [ai.duycao.xyz](https://ai.duycao.xyz)
+- Architecture overview: [github.com/duycaoxyz/xyz](https://github.com/duycaoxyz/xyz)
