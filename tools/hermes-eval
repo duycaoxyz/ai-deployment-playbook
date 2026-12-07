@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""hermes-eval: run real requests through this box's Hermes and score the answers.
+
+Usage:
+  hermes-eval [--cases FILE] [--only ID,ID] [--out DIR] [--timeout SEC]
+  hermes-eval --compare            # last two runs side by side
+
+Each case (one JSON object per line in the cases file):
+  id          short name
+  prompt      the request, as the operator wrote it (or close to it)
+  all         regexes that must ALL match the answer (case-insensitive)
+  any         regexes of which at least one must match
+  none        regexes that must NOT match
+  max_api_calls / max_seconds   optional budgets (reported, and fail the case if exceeded)
+  max_avg_sentence_words        reply-style check on the prose (code, tables and lists left out)
+  note        why the case exists
+Regexes may contain {NAME} placeholders filled from the `live` block at the top of the cases file
+(a line {"live": {"NAME": "shell command"}}), so facts like the running model are checked against
+the live system instead of a value frozen in the file.
+
+Read-only by design: cases must be questions, never "log", "send", "delete" or anything that writes.
+One-shot runs use the normal Hermes config, SOUL, memory and tools (`hermes -z`).
+"""
+import argparse, json, os, re, subprocess, sys, time
+from datetime import datetime
+from pathlib import Path
+
+HOST = os.uname().nodename
+DEF_CASES = Path(f"/usr/local/share/hermes-eval/cases/{HOST}.jsonl")
+DEF_OUT = Path("/root/data/hermes-eval")
+
+
+def load(path):
+    live, cases = {}, []
+    for ln in Path(path).read_text().splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        d = json.loads(ln)
+        if "live" in d:
+            live.update(d["live"])
+        else:
+            cases.append(d)
+    return live, cases
+
+
+def resolve_live(live):
+    vals = {}
+    for k, cmd in live.items():
+        try:
+            out = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=60).stdout.strip()
+        except Exception as e:
+            out = ""
+        vals[k] = out
+    return vals
+
+
+def fill(rx, vals):
+    def sub(m):
+        v = vals.get(m.group(1), "")
+        return re.escape(v) if v else "(?!x)x"   # an empty live value can never match
+    return re.sub(r"\{([A-Z_]+)\}", sub, rx)
+
+
+def run_case(c, vals, timeout):
+    usage = f"/tmp/hermes-eval-{os.getpid()}-{c['id']}.json"
+    t0 = time.time()
+    try:
+        p = subprocess.run(["hermes", "-z", c["prompt"], "--usage-file", usage],
+                           capture_output=True, text=True, timeout=timeout, cwd="/root")
+        answer, rc = p.stdout.strip(), p.returncode
+    except subprocess.TimeoutExpired:
+        answer, rc = "", "timeout"
+    secs = round(time.time() - t0, 1)
+    try:
+        u = json.loads(Path(usage).read_text()); Path(usage).unlink()
+    except Exception:
+        u = {}
+    fails = []
+    for rx in c.get("all", []):
+        if not re.search(fill(rx, vals), answer, re.I | re.S):
+            fails.append(f"missing /{rx}/")
+    if c.get("any") and not any(re.search(fill(rx, vals), answer, re.I | re.S) for rx in c["any"]):
+        fails.append("none of /" + "/ | /".join(c["any"]) + "/")
+    for rx in c.get("none", []):
+        if re.search(fill(rx, vals), answer, re.I | re.S):
+            fails.append(f"forbidden /{rx}/")
+    if c.get("max_avg_sentence_words"):
+        prose = re.sub(r"```.*?```|^\s*[|#>-].*$", " ", answer, flags=re.S | re.M)
+        sents = [x for x in re.split(r"(?<=[.!?])\s+", prose) if len(x.split()) > 2]
+        avg = sum(len(x.split()) for x in sents) / len(sents) if sents else 0
+        if avg > c["max_avg_sentence_words"]:
+            fails.append(f"avg sentence {avg:.1f} words > {c['max_avg_sentence_words']}")
+    calls = u.get("api_calls")
+    if c.get("max_api_calls") and calls is not None and calls > c["max_api_calls"]:
+        fails.append(f"api_calls {calls} > {c['max_api_calls']}")
+    if c.get("max_seconds") and secs > c["max_seconds"]:
+        fails.append(f"seconds {secs} > {c['max_seconds']}")
+    if rc != 0:
+        fails.append(f"exit {rc}")
+    return {"id": c["id"], "pass": not fails, "fails": fails, "seconds": secs, "api_calls": calls,
+            "input_tokens": u.get("input_tokens"), "model": u.get("model"), "answer": answer}
+
+
+def compare(out):
+    runs = sorted(d for d in out.iterdir() if (d / "results.jsonl").exists())[-2:]
+    if len(runs) < 2:
+        print("need two runs"); return
+    a, b = [{r["id"]: r for r in map(json.loads, (d / "results.jsonl").read_text().splitlines())} for d in runs]
+    print(f"{'case':28} {runs[0].name:>17} {runs[1].name:>17}")
+    for k in sorted(set(a) | set(b)):
+        f = lambda r: "-" if r is None else ("pass" if r["pass"] else "FAIL") + f" {r['seconds']:.0f}s"
+        print(f"{k:28} {f(a.get(k)):>17} {f(b.get(k)):>17}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cases", default=str(DEF_CASES))
+    ap.add_argument("--only")
+    ap.add_argument("--out", default=str(DEF_OUT))
+    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--compare", action="store_true")
+    a = ap.parse_args()
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    if a.compare:
+        return compare(out)
+    live, cases = load(a.cases)
+    if a.only:
+        keep = set(a.only.split(",")); cases = [c for c in cases if c["id"] in keep]
+    vals = resolve_live(live)
+    run = out / datetime.now().strftime("%Y%m%d-%H%M%S"); run.mkdir()
+    (run / "live.json").write_text(json.dumps(vals, indent=1))
+    res = []
+    with open(run / "results.jsonl", "w") as fh:
+        for c in cases:
+            r = run_case(c, vals, a.timeout); res.append(r)
+            fh.write(json.dumps(r) + "\n"); fh.flush()
+            print(f"{'PASS' if r['pass'] else 'FAIL'} {r['id']:28} {r['seconds']:6.0f}s calls={r['api_calls']} {'; '.join(r['fails'])}", flush=True)
+    n = sum(r["pass"] for r in res)
+    secs = [r["seconds"] for r in res]
+    model = next((r["model"] for r in res if r.get("model")), "?")
+    lines = [f"# Hermes eval {run.name} on {HOST}", "",
+             f"Score: {n}/{len(res)} passed. Model: {model}. Median time {sorted(secs)[len(secs)//2] if secs else 0:.0f}s.", "",
+             "| case | result | seconds | model calls | why it failed |", "|---|---|---|---|---|"]
+    for r in res:
+        lines.append(f"| {r['id']} | {'pass' if r['pass'] else 'FAIL'} | {r['seconds']:.0f} | {r['api_calls']} | {'; '.join(r['fails'])} |")
+    (run / "summary.md").write_text("\n".join(lines) + "\n")
+    print(f"\nScore {n}/{len(res)}. Results: {run}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

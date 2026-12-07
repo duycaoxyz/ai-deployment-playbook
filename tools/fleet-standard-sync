@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Push pve:/root/fleet-standard to every guest in machines.json, run every module installer there and
+# on pve (bin/fleet-standard-install, order in modules.txt), then check the installed files against
+# the source (each module's CHECK file).
+#
+#   fleet-standard-sync            sync + install + verify
+#   fleet-standard-sync --check    verify only, change nothing (run this first and read any DRIFT)
+#   fleet-standard-sync --help     this text
+#
+# pve is the only place to edit; the source is a git repo (2026-11-14), commit there. Guest copies at
+# /root/fleet-standard are mirrors, overwritten by every sync (.git, .claude, *.bak-* and __pycache__
+# are not copied). The REA bundle is pushed separately (rea/bin/rea-push-bundle). narrowgate-prod is
+# not a fleet guest and is not touched. Write-only guests (machines.json, VM-EXP) get the push and the
+# installers, and pve reads back only exit codes (the operator, 2026-10-17).
+#
+# Output per box: one line per module installer (ok / FAILED with its last lines), then the check:
+#   DRIFT path      installed file differs from the source (fails the run)
+#   MISSING path    an "exists" line in a CHECK file has no file (fails the run)
+#   EDITED path     a Hermes skill copy differs (warning only: Hermes edits its own skills; merge the
+#                   change into pve before the next sync overwrites it)
+#   STALE mirror    /root/fleet-standard on the guest differs from pve (fails the run)
+set -uo pipefail
+SRC="${FLEET_STANDARD_SRC:-/root/fleet-standard}"   # override only to --check a worktree
+CHECK=0
+case "${1:-}" in
+  '') ;;
+  --check) CHECK=1 ;;
+  -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "fleet-standard-sync: unknown argument '$1' (use --check or --help)" >&2; exit 64 ;;
+esac
+if [ "$CHECK" = 0 ] && [ "$SRC" != /root/fleet-standard ]; then
+  echo "fleet-standard-sync: a full sync deploys /root/fleet-standard only (FLEET_STANDARD_SRC is for --check)" >&2; exit 64
+fi
+[ "$CHECK" = 1 ] || "$SRC/bin/fleet-standard-index" || echo "  INDEX FAILED"
+
+EXCL=(--exclude=.git --exclude=.claude --exclude='*.bak-*' --exclude='*.bak' --exclude=__pycache__ --exclude='*.pyc')
+mirror_sum() {  # shell command printing the checksum of a fleet-standard tree, same exclusions as the push
+  printf '%s' "cd $1 && find . \\( -name .git -o -name .claude -o -name __pycache__ \\) -prune -o -type f ! -name '*.bak-*' ! -name '*.bak' ! -name '*.pyc' -exec md5sum {} + | LC_ALL=C sort -k2 | md5sum | cut -c1-32"
+}
+
+# Expected checksums come from pve, so a stale guest mirror cannot make a stale install look consistent.
+EXPECT=$(cd "$SRC" && for c in */CHECK; do
+  mod=${c%/CHECK}
+  while read -r a b c3 d; do
+    case "$a" in ''|'#'*) continue ;; esac
+    if [ "$a" = exists ]; then echo "exists $b ${c3:--} -"; continue; fi
+    echo "$a $(md5sum < "$mod/$b" | cut -c1-32) ${c3:--} ${d:--}"
+  done < "$c"
+done)
+VERIFY="bad=0
+while read -r f want host level; do
+  case \"\$host\" in -) ;; '!'*) [ \"\$(hostname)\" != \"\${host#!}\" ] || continue ;; *) [ \"\$(hostname)\" = \"\$host\" ] || continue ;; esac
+  if [ \"\$f\" = exists ]; then [ -e \"\$want\" ] || { echo \"  MISSING \$want\"; bad=1; }; continue; fi
+  [ -e \"\$f\" ] || continue
+  [ \"\$(md5sum < \"\$f\" | cut -c1-32)\" = \"\$want\" ] && continue
+  if [ \"\$level\" = warn ]; then echo \"  EDITED \$f\"; else echo \"  DRIFT \$f\"; bad=1; fi
+done <<'EOX'
+$EXPECT
+EOX
+if [ -d /root/fleet-standard ] && [ \"\$(hostname)\" != pve ]; then
+  [ \"\$($(mirror_sum /root/fleet-standard))\" = \"$(bash -c "$(mirror_sum "$SRC")")\" ] || { echo '  STALE /root/fleet-standard mirror'; bad=1; }
+fi
+[ \$bad = 0 ] && echo '  consistent'
+"
+INSTALL='/root/fleet-standard/bin/fleet-standard-install'
+
+run() {  # run <access> <target> <cmd>
+  case "$1" in
+    ssh) ssh -o ConnectTimeout=8 -o BatchMode=yes "$2" "bash -c $(printf %q "$3")" ;;
+    pct) pct exec "$2" -- bash -c "$3" ;;
+    local) bash -c "$3" ;;
+  esac
+}
+push_pct() {  # replace the mirror inside a container in one step
+  tar -C /root "${EXCL[@]}" -c fleet-standard | pct exec "$1" -- bash -c 'rm -rf /root/fleet-standard.new && mkdir -p /root/fleet-standard.new && tar -C /root/fleet-standard.new --strip-components=1 -x && rm -rf /root/fleet-standard && mv /root/fleet-standard.new /root/fleet-standard'
+}
+
+machines=$(python3 -c 'import json,sys;[print(m["name"],m["access"],m["target"],int(m.get("write_only",False))) for m in json.load(open(sys.argv[1]))["machines"]]' "$SRC/machines.json")
+fail=0; summary=()
+while read -r name access target wo <&3; do
+  echo "== $name"
+  if [ "${wo:-0}" = 1 ]; then
+    if [ $CHECK = 1 ]; then echo "  write-only box: not checked"; continue; fi
+    push_pct "$target" >/dev/null 2>&1 || { echo "  SYNC FAILED"; fail=1; summary+=("$name: sync failed"); continue; }
+    run "$access" "$target" "$INSTALL" >/dev/null 2>&1; rc=$?
+    if [ $rc = 0 ]; then echo "  pushed + installed (write-only, nothing read back)"
+    else echo "  $rc installer(s) exited non-zero (write-only: names not read back)"; fail=1; summary+=("$name: $rc installer(s) failed"); fi
+    continue
+  fi
+  if [ $CHECK = 0 ]; then
+    if [ "$access" = ssh ]; then
+      rsync -a --delete --delete-excluded --checksum "${EXCL[@]}" -e "ssh -o ConnectTimeout=8 -o BatchMode=yes" "$SRC/" "$target:/root/fleet-standard/" || { echo "  SYNC FAILED"; fail=1; summary+=("$name: sync failed"); continue; }
+    elif [ "$access" = pct ]; then
+      push_pct "$target" || { echo "  SYNC FAILED"; fail=1; summary+=("$name: sync failed"); continue; }
+    fi
+    # REA bundle (~300 MB) lives outside the mirror; streamed only when the guest lacks the pinned version
+    [ "$access" = local ] || "$SRC/rea/bin/rea-push-bundle" "$name" "$access" "$target" || { echo "  REA BUNDLE FAILED"; fail=1; summary+=("$name: REA bundle"); }
+    out=$(run "$access" "$target" "$INSTALL"); rc=$?
+    echo "$out"
+    [ $rc = 0 ] || { fail=1; summary+=("$name: $(grep -o 'FAILED: .*' <<<"$out" || echo "installers exit $rc")"); }
+  fi
+  out=$(run "$access" "$target" "$VERIFY"); echo "$out"
+  grep -q consistent <<<"$out" || { fail=1; summary+=("$name: check: $(grep -cE '^  (DRIFT|MISSING|STALE)' <<<"$out") problem(s)"); }
+done 3<<< "$machines"$'\n'"pve local - 0"
+
+echo "== summary"
+if [ ${#summary[@]} = 0 ]; then echo "  all boxes ok"; else printf '  %s\n' "${summary[@]}"; fi
+exit $fail

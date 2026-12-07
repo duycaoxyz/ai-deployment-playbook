@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""rag-eval: score a search service on a golden question set (fleet retrieval standard, 2026-11-15).
+
+  rag-eval URL GOLDEN.jsonl [--k 10] [--json out.json] [--field q] [-v]
+
+URL takes POST {"q": ..., "k": ...} (the field name is --field) and answers
+{"results": [{"path": ...}, ...], "confident": bool}. GOLDEN.jsonl has one line per question:
+  {"q": "how much do I pay for power", "expect": ["utilities/amber/"]}     a path substring that counts
+  {"q": "capital of Peru", "negative": true}                              nothing in the files answers it
+Prints hit@1, hit@4, MRR@10, confident on real questions and on negatives, then every miss.
+Example (xyz): rag-eval http://127.0.0.1:5212/search /root/repos/duycaoxyz/apps/files-index/eval/golden.jsonl
+files-index also has its own eval/eval.py, which scores candidate code on a snapshot before deploy.
+"""
+import argparse, json, sys, time, urllib.request
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("url")
+    ap.add_argument("golden")
+    ap.add_argument("--k", type=int, default=10)
+    ap.add_argument("--field", default="q")
+    ap.add_argument("--json")
+    ap.add_argument("-v", action="store_true")
+    a = ap.parse_args()
+    golden = [json.loads(l) for l in open(a.golden) if l.strip()]
+    rows = []
+    for g in golden:
+        body = json.dumps({a.field: g["q"], "k": a.k}).encode()
+        req = urllib.request.Request(a.url, data=body, headers={"Content-Type": "application/json"})
+        t0 = time.time()
+        with urllib.request.urlopen(req, timeout=30) as r:
+            res = json.load(r)
+        ms = round((time.time() - t0) * 1000)
+        paths = [str(x.get("path", "")) for x in res.get("results", [])]
+        rank = next((i + 1 for i, p in enumerate(paths) if any(e in p for e in g.get("expect", []))), None)
+        rows.append({"q": g["q"], "negative": bool(g.get("negative")), "rank": rank,
+                     "confident": bool(res.get("confident")), "ms": ms, "top": paths[:4]})
+    pos = [r for r in rows if not r["negative"]]
+    neg = [r for r in rows if r["negative"]]
+    n = len(pos) or 1
+    s = {"questions": len(pos), "negatives": len(neg),
+         "hit@1": round(sum(r["rank"] == 1 for r in pos) / n, 3),
+         "hit@4": round(sum(bool(r["rank"]) and r["rank"] <= 4 for r in pos) / n, 3),
+         "mrr@10": round(sum(1 / r["rank"] for r in pos if r["rank"] and r["rank"] <= 10) / n, 3),
+         "confident_on_real": round(sum(r["confident"] for r in pos) / n, 3),
+         "confident_on_negative": round(sum(r["confident"] for r in neg) / (len(neg) or 1), 3),
+         "ms_median": sorted(r["ms"] for r in rows)[len(rows) // 2] if rows else 0}
+    for r in rows:
+        miss = (not r["negative"] and (not r["rank"] or r["rank"] > 4)) or (r["negative"] and r["confident"])
+        if a.v or miss:
+            tag = "NEG" if r["negative"] else f"rank={r['rank']}"
+            print(f"  {tag:8} conf={int(r['confident'])} {r['q']}\n           {r['top'][:2]}")
+    print(json.dumps(s, indent=1))
+    if a.json:
+        json.dump({"summary": s, "rows": rows}, open(a.json, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
