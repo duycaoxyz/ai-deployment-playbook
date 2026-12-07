@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""notes-panel: build the split-screen Notes page for a static HTML page (fleet notes-panel standard).
+
+    notes-panel <page dir> <public url path> [--host https://dev.example.com] [--pages '.page']
+    notes-panel ~/site/docs/onepagers/case-study /onepagers/case-study/ --host https://dev.example.com
+    notes-panel <page dir> --refresh   rebuild an existing edit/ page with this version, same url/host/pages
+
+Reads <page dir>/index.html and writes <page dir>/edit/index.html: the page as a read-only preview
+on the left, the Notes panel on the right (Markdown/text box, timestamped cards with Edit, Copy,
+Delete, Copy all and Complete all, which clears the list once the notes are done). To comment, highlight text on the page, right-click and choose Comment; the
+card keeps the quote and its page, and the text stays highlighted. The box takes general notes. The
+page itself is untouched. Cards live in that browser's localStorage under notes:<url path>.
+
+--host (or $NOTES_PANEL_HOST) is the site the page is served from; it heads the Copy all text.
+The page runs in its own frame on the left, laid out at the full window width (as a visitor sees it)
+and scaled down to fit beside the panel, so the panel never squashes it into a narrower layout
+(shrink to fit, 2026-11-15). <base href=<url path>> keeps its
+assets loading; both documents carry the noindex robots tag.
+The preview follows the page live: every 2 s the edit page fetches <url path> and fingerprints the
+page's own stylesheets, scripts and images, and swaps in the new version when any of them differs from
+what it shows, including a page edited after this script ran (2026-11-04, fully synced 2026-11-15).
+Rerun only when the page's structure for --pages changes or this script is updated.
+Commenting (19 Oct 2026, vm-product, the operator): highlight text, right-click, Comment; links work.
+The standard: skill notes-panel-standard. Source: pve:/root/fleet-standard/notes-panel/ (from
+vm-client's ~/inbox/page-edit/make_edit.py, 2026-10-19). Deploy only from there.
+"""
+import re, json, argparse, os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'lib', 'notes-panel'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'lib'))
+import html, blocks
+
+ap = argparse.ArgumentParser(description='Build <page dir>/edit/index.html with the Notes panel.')
+ap.add_argument('page_dir'); ap.add_argument('url_path', nargs='?')
+ap.add_argument('--refresh', action='store_true',
+                help='rebuild an existing <page dir>/edit/ with this version of the script, reusing its url path, --host and --pages')
+ap.add_argument('--pages', default=None,
+                help='CSS selector for one page or slide, numbered p1, p2... (default .page; a deck might use section.fs-section)')
+ap.add_argument('--host', default=os.environ.get('NOTES_PANEL_HOST', ''),
+                help='site origin for the Copy all header, e.g. https://dev.example.com')
+args = ap.parse_args()
+if args.refresh:
+    # 2026-11-15: rebuild old /edit pages (their sync code is baked in) without knowing the original flags
+    try:
+        prev = open(os.path.join(args.page_dir.rstrip('/'), 'edit', 'index.html'), encoding='utf-8').read()
+    except OSError:
+        sys.exit('--refresh: no edit/index.html in ' + args.page_dir)
+    k = re.search(r"var KEY = 'notes:([^']*)'", prev)
+    pu = re.search(r"PAGE_URL = '([^']*)'", prev)
+    ps = re.search(r"pages = \[\]\.slice\.call\(doc\.querySelectorAll\('((?:[^'\\]|\\.)*)'\)\)", prev)
+    if not k:
+        sys.exit('--refresh: could not read the url path from the old edit page; run notes-panel with it instead')
+    args.url_path = args.url_path or k.group(1)
+    if not args.host and pu and pu.group(1).endswith(k.group(1)):
+        args.host = pu.group(1)[:len(pu.group(1)) - len(k.group(1))]
+    if args.pages is None and ps:
+        args.pages = ps.group(1).replace("\\'", "'")
+if not args.url_path:
+    ap.error('url_path is required (or use --refresh on a page that already has an edit/ page)')
+if args.pages is None:
+    args.pages = '.page'
+src_dir, url, host = args.page_dir.rstrip('/'), args.url_path, args.host.rstrip('/')
+SRC = os.path.join(src_dir, 'index.html')
+OUT_DIR = os.path.join(src_dir, 'edit')
+slug = url.strip('/').replace('/', '-') or 'root'
+
+raw, blks = blocks.parse(SRC)
+
+inserts = []
+for b in blks:
+    attrs = ' data-a="%s" data-kind="%s" data-len="%d"' % (b['anchor'], html.escape(b['kind']), b['chars'])
+    inserts.append((b['open_b'] - 1, attrs))
+
+out = raw
+for pos, s in sorted(inserts, key=lambda x: -x[0]):
+    if out[pos - 1] == '/':
+        pos -= 1
+    out = out[:pos] + s + out[pos:]
+
+PANEL = r'''
+<style id="ngedit-css">
+  :root{ --ngw: min(480px, 40vw) }
+  html, body{ margin:0; height:100%; overflow:hidden; background:#fff }
+  /* Shrink to fit (2026-11-15, the operator: the panel "deforms the entire page"): the work is laid out in its frame at
+     the full window width, as a visitor sees it, then scaled down to the space left of the panel. fit() sets
+     width, height and scale; this rule is the no-JS fallback. */
+  #ngframe{ position:fixed; top:0; left:0; width:calc(100% - var(--ngw)); height:100%; border:0; display:block; transform-origin:0 0 }
+  #ngedit{ position:fixed; top:0; right:0; bottom:0; width:var(--ngw); z-index:9999; display:flex; flex-direction:column;
+    color:#18181B; background:#FAFAF9; border-left:1px solid #E4E4E7; font-size:13px; line-height:1.45 }
+  #ngedit, #ngedit *{ box-sizing:border-box; font-family:system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,'Liberation Sans',sans-serif !important; letter-spacing:normal }
+  #ngedit .hd{ padding:12px 14px 10px; border-bottom:1px solid #E4E4E7; background:#fff }
+  #ngedit .top{ display:flex; align-items:center; justify-content:space-between; gap:8px }
+  #ngedit h4{ margin:0; font-size:11px; letter-spacing:.08em !important; text-transform:uppercase; color:#71717A; font-weight:600 }
+  #ngedit .hint{ color:#71717A; font-size:11.5px; margin-top:3px }
+  #ngedit button{ font-size:12px; padding:5px 10px; border:1px solid #D4D4D8; background:#fff; border-radius:5px; cursor:pointer; color:#18181B }
+  #ngedit button:hover{ background:#F4F4F5 }
+  #ngedit button.primary{ background:#18181B; color:#fff; border-color:#18181B }
+  #ngedit button.primary:hover{ background:#27272A }
+  #ngedit button.quiet{ border-color:transparent; background:none; color:#52525B; padding:3px 7px }
+  #ngedit button.quiet:hover{ background:#F4F4F5; color:#18181B }
+  #ngedit .ed{ padding:10px 14px; border-bottom:1px solid #E4E4E7; background:#fff }
+  #ngedit .ed.editing{ background:#FFFBEB }
+  #ngedit .edlab{ font-size:11px; color:#B45309; margin-bottom:4px; display:none }
+  #ngedit .ed.editing .edlab{ display:block }
+  #ngedit textarea{ width:100%; height:150px; resize:vertical; border:1px solid #E4E4E7; border-radius:6px; padding:9px 11px; outline:none;
+    color:#18181B; background:#fff; font:13.5px/1.55 ui-monospace,'SF Mono',Menlo,Consolas,monospace !important; tab-size:2 }
+  #ngedit textarea:focus{ border-color:#2563EB; box-shadow:0 0 0 1px #2563EB }
+  #ngedit .edb{ display:flex; gap:6px; margin-top:8px; align-items:center }
+  #ngedit .st{ margin-left:auto; font-size:11px; color:#A1A1AA }
+  #ngedit .list{ flex:1; overflow:auto; padding:12px 14px 40px }
+  #ngedit .empty{ color:#A1A1AA; font-size:12.5px; padding:20px 4px; text-align:center }
+  #ngedit .card{ background:#fff; border:1px solid #E4E4E7; border-radius:8px; padding:10px 12px 8px; margin-bottom:10px }
+  #ngedit .card.on{ border-color:#F59E0B; box-shadow:0 0 0 1px #F59E0B }
+  #ngedit .ch{ display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:6px }
+  #ngedit .ts{ font-size:11.5px; font-weight:600; color:#3F3F46 }
+  #ngedit .ts small{ font-weight:400; color:#A1A1AA; margin-left:4px }
+  #ngedit .cb{ font-size:13px; color:#27272A; overflow-wrap:anywhere }
+  #ngedit .cb p{ margin:0 0 6px } #ngedit .cb ul{ margin:0 0 6px; padding-left:18px } #ngedit .cb li{ margin:2px 0 }
+  #ngedit .cb h5{ margin:6px 0 4px; font-size:13px; font-weight:650 }
+  #ngedit .cb code{ font-family:ui-monospace,Menlo,monospace !important; font-size:12px; background:#F4F4F5; padding:0 3px; border-radius:3px }
+  #ngedit .ft{ display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 14px; border-top:1px solid #E4E4E7; background:#fff; font-size:12px; color:#52525B }
+  #ngedit .cf{ display:flex; gap:2px; justify-content:flex-end; margin-top:4px }
+  #ngedit .card{ cursor:default } #ngedit .card.act{ border-color:#EAB308; box-shadow:0 0 0 1px #EAB308 }
+  #ngedit .q{ margin:0 0 7px; padding:4px 0 4px 9px; border-left:3px solid #FACC15; color:#52525B; font-size:12.5px; cursor:pointer; overflow-wrap:anywhere }
+  #ngedit .q:hover{ color:#18181B } #ngedit .ql{ display:block; font-size:11px; color:#A1A1AA; margin-bottom:1px }
+  #ngedit .q.lost{ border-left-color:#D4D4D8; cursor:default } #ngedit .q.lost .ql::after{ content:' (text no longer on the page)' }
+  .client-ops{ position:fixed; z-index:10000; font-family:system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif; font-size:13px; color:#18181B; display:none }
+  .client-ops.show{ display:block }
+  #client-ops-menu{ min-width:210px; background:#fff; border:1px solid #E4E4E7; border-radius:8px; box-shadow:0 6px 22px rgba(0,0,0,.2); padding:4px }
+  #client-ops-menu button{ display:block; width:100%; text-align:left; border:0; background:none; padding:7px 10px; border-radius:5px; font-size:13px; color:#18181B; cursor:pointer }
+  #client-ops-menu button:hover, #client-ops-menu button:focus{ background:#F4F4F5; outline:none }
+  #client-ops-menu #client-ops-m-text{ font-weight:600 } #client-ops-menu svg{ width:14px; height:14px; vertical-align:-2px; margin-right:7px }
+  #client-ops-menu #client-ops-m-sec, #client-ops-menu #client-ops-m-copy{ padding-left:31px }
+  #client-ops-menu hr{ border:0; border-top:1px solid #E4E4E7; margin:4px 2px }
+  #client-ops-pop{ width:320px; background:#fff; border:1px solid #E4E4E7; border-radius:10px; box-shadow:0 8px 28px rgba(0,0,0,.22); padding:10px 12px 10px }
+  #client-ops-pop .ctx{ padding:2px 0 2px 9px; border-left:3px solid #FACC15; color:#52525B; font-size:12px; margin-bottom:8px; max-height:58px; overflow:hidden; overflow-wrap:anywhere }
+  #client-ops-pop .ctx b{ display:block; font-weight:500; font-size:11px; color:#A1A1AA }
+  #client-ops-pop textarea{ width:100%; height:78px; resize:vertical; border:1px solid #D4D4D8; border-radius:6px; padding:7px 9px; outline:none; box-sizing:border-box;
+    font:13px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif; color:#18181B }
+  #client-ops-pop textarea:focus{ border-color:#2563EB; box-shadow:0 0 0 1px #2563EB }
+  #client-ops-pop .row{ display:flex; justify-content:flex-end; gap:6px; margin-top:8px }
+  #client-ops-pop button{ font-size:12.5px; padding:5px 12px; border:1px solid #D4D4D8; background:#fff; border-radius:999px; cursor:pointer; color:#18181B }
+  #client-ops-pop button.primary{ background:#2563EB; border-color:#2563EB; color:#fff } #client-ops-pop button.primary:disabled{ opacity:.45; cursor:default }
+  @media print{ #ngedit, .client-ops{ display:none !important } #ngframe{ width:100% !important; height:auto !important; transform:none !important } }
+</style>
+<div id="ngedit">
+  <div class="hd">
+    <div class="top"><h4>Notes &middot; __TITLE__</h4></div>
+    <div class="hint">To comment, highlight text on the work, right-click and choose Comment. Every comment is saved here as a card. The box below takes general notes.</div>
+  </div>
+  <div class="ed" id="nge-ed">
+    <div class="edlab" id="nge-edlab"></div>
+    <textarea id="nge-txt" spellcheck="true" placeholder="## Page 2&#10;- Headline is too long, cut to one line&#10;- Swap the inbox chart for a table"></textarea>
+    <div class="edb">
+      <button class="primary" id="nge-save">Save</button>
+      <button id="nge-cancel" style="display:none">Cancel edit</button>
+      <span class="st" id="nge-st"></span>
+    </div>
+  </div>
+  <div class="list" id="nge-list"></div>
+  <div class="ft"><span id="nge-count">No notes</span><span><button id="nge-done" title="Mark every note done and clear the list (after the changes are made)">Complete all</button> <button id="nge-content" title="Copy the whole page as Markdown">Copy content</button> <button class="primary" id="nge-all">Copy all</button></span></div>
+</div>
+<div class="client-ops" id="client-ops-menu" role="menu"><button type="button" role="menuitem" id="client-ops-m-text"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" stroke-linejoin="round"/></svg>Comment</button><button type="button" role="menuitem" id="client-ops-m-sec">Comment on this section</button><hr><button type="button" role="menuitem" id="client-ops-m-copy">Copy</button></div>
+<div class="client-ops" id="client-ops-pop" role="dialog" aria-label="Add a comment"><div class="ctx" id="client-ops-ctx"></div><textarea id="client-ops-txt" placeholder="Add a comment"></textarea><div class="row"><button type="button" id="client-ops-cancel">Cancel</button><button type="button" class="primary" id="client-ops-ok" disabled>Comment</button></div></div>
+<script id="ngedit-js">
+(function(){
+  var KEY = 'notes:__URL__', DRAFT = KEY + ':draft';
+  // 2026-11-04 (the operator): every copy names the page it is about.
+  var PAGE_TITLE = __PAGE_TITLE_JS__, PAGE_URL = '__HOST____URL__', PAGE_PATH = '__PATH__';
+  function heading(){ return 'Notes on ' + (PAGE_TITLE ? PAGE_TITLE + ' (' + PAGE_URL + ')' : PAGE_URL) + '\n\n'; }
+  // carry over cards saved before the panel was named Notes (19 Oct 2026)
+  try { ['', ':draft'].forEach(function(sfx){ var old = localStorage.getItem('ngfeedback:__URL__' + sfx); if (old != null && localStorage.getItem(KEY + sfx) == null) localStorage.setItem(KEY + sfx, old); localStorage.removeItem('ngfeedback:__URL__' + sfx); }); } catch(e){}
+  var frame = document.getElementById('ngframe'), doc = null, win = null, pages = [];
+  // Shrink to fit: layout width = the window width, scale S = room left of the panel / that width.
+  // Rects from inside the frame are in its unscaled pixels, so anything placed over it multiplies by S.
+  var S = 1;
+  function fit(){
+    var W = window.innerWidth, room = W - document.getElementById('ngedit').offsetWidth;
+    S = Math.max(0.2, Math.min(1, room / W));
+    frame.style.width = W + 'px';
+    frame.style.height = (window.innerHeight / S) + 'px';
+    frame.style.transform = 'scale(' + S + ')';
+    frame.title = 'Preview of the work at ' + W + ' px wide, shown at ' + Math.round(S * 100) + '%';
+  }
+  fit();
+  window.addEventListener('resize', fit);
+  var ta = document.getElementById('nge-txt'), st = document.getElementById('nge-st'), list = document.getElementById('nge-list');
+  var cards = [], editing = null, active = null, ranges = {}, pending = null;
+
+  function load(){ try { cards = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch(e){ cards = []; } }
+  function store(){ try { localStorage.setItem(KEY, JSON.stringify(cards)); } catch(e){ status('Not saved: storage blocked'); } }
+  function status(m){ st.textContent = m; }
+  function esc(s){ return s.replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+
+  function stamp(iso){
+    var d = new Date(iso);
+    return d.toLocaleDateString('en-AU', { weekday:'short', day:'numeric', month:'short' }) + ', ' +
+           d.toLocaleTimeString('en-AU', { hour:'numeric', minute:'2-digit' }).replace(' ', '');
+  }
+
+  // enough Markdown for notes: headings, bullets, bold, italics, inline code, paragraphs
+  function md(src){
+    var out = [], inList = false;
+    src.split('\n').forEach(function(line){
+      var l = esc(line)
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+        .replace(/(^|[^*])\*([^*]+)\*/g, '$1<i>$2</i>');
+      var li = /^\s*[-*]\s+(.*)$/.exec(l), h = /^#{1,6}\s+(.*)$/.exec(l);
+      if (li){ if (!inList){ out.push('<ul>'); inList = true; } out.push('<li>' + li[1] + '</li>'); return; }
+      if (inList){ out.push('</ul>'); inList = false; }
+      if (h) out.push('<h5>' + h[1] + '</h5>');
+      else if (l.trim()) out.push('<p>' + l + '</p>');
+    });
+    if (inList) out.push('</ul>');
+    return out.join('');
+  }
+
+  function render(){
+    list.innerHTML = '';
+    document.getElementById('nge-count').textContent = cards.length ? cards.length + (cards.length === 1 ? ' note' : ' notes') : 'No notes';
+    if (!cards.length){ list.innerHTML = '<div class="empty">No saved notes yet.</div>'; return; }
+    cards.slice().reverse().forEach(function(c){
+      var el = document.createElement('div');
+      el.className = 'card' + (editing === c.id ? ' on' : '') + (active === c.id ? ' act' : ''); el.setAttribute('data-id', c.id);
+      el.innerHTML = '<div class="ch"><span class="ts">' + stamp(c.created) +
+        (c.edited ? '<small>edited ' + stamp(c.edited) + '</small>' : '') + '</span></div>' +
+        anchorHtml(c) + '<div class="cb">' + md(c.text) + '</div>' +
+        '<div class="cf"><button class="quiet" data-k="edit">Edit</button><button class="quiet" data-k="copy">Copy</button><button class="quiet" data-k="del">Delete</button></div>';
+      el.querySelector('[data-k=edit]').onclick = function(){ startEdit(c); };
+      var qa = el.querySelector('.q'); if (qa) qa.onclick = function(){ goTo(c); };
+      el.querySelector('[data-k=copy]').onclick = function(){ copy(heading() + asText(c), this, 'Copied'); };
+      el.querySelector('[data-k=del]').onclick = function(){
+        if (!confirm('Delete this note?')) return;
+        cards = cards.filter(function(x){ return x.id !== c.id; });
+        if (editing === c.id) stopEdit();
+        store(); paint(); render();
+      };
+      list.appendChild(el);
+    });
+  }
+
+  function where(a){ return a.label || 'the page'; }
+  function asText(c){
+    var a = c.anchor, on = '';
+    if (a && a.type === 'text') on = 'On ' + PAGE_PATH + ' · ' + where(a) + ': "' + a.quote.replace(/\s+/g, ' ').trim() + '"\n';
+    else if (a && a.type === 'section') on = 'On ' + PAGE_PATH + ' · ' + where(a) + ' (the whole section)\n';
+    else on = 'On ' + PAGE_PATH + ' (general note)\n';
+    return '### ' + stamp(c.created) + (c.edited ? ' (edited ' + stamp(c.edited) + ')' : '') + '\n' + on + c.text.trim() + '\n';
+  }
+  function anchorHtml(c){
+    var a = c.anchor; if (!a) return '';
+    var lost = a.type === 'text' && !ranges[c.id];
+    return '<div class="q' + (lost ? ' lost' : '') + '" title="Show it on the page"><span class="ql">' + esc(where(a)) + (a.type === 'section' ? ' &middot; whole section' : '') + '</span>' +
+      (a.type === 'text' ? esc(a.quote.length > 220 ? a.quote.slice(0, 217) + '...' : a.quote) : '') + '</div>';
+  }
+
+  function copy(text, btn, label){
+    navigator.clipboard.writeText(text).then(function(){
+      var was = btn.textContent; btn.textContent = label; setTimeout(function(){ btn.textContent = was; }, 1400);
+    });
+  }
+
+  function startEdit(c){
+    editing = c.id; ta.value = c.text;
+    document.getElementById('nge-ed').classList.add('editing');
+    document.getElementById('nge-edlab').textContent = 'Editing the note from ' + stamp(c.created) + (c.anchor ? ' on ' + where(c.anchor) : '');
+    document.getElementById('nge-cancel').style.display = '';
+    ta.focus(); render();
+  }
+  function stopEdit(){
+    editing = null; ta.value = localStorage.getItem(DRAFT) || '';
+    document.getElementById('nge-ed').classList.remove('editing');
+    document.getElementById('nge-cancel').style.display = 'none';
+    render();
+  }
+
+  document.getElementById('nge-save').onclick = function(){
+    var text = ta.value.trim();
+    if (!text){ status('Write something first'); return; }
+    var now = new Date().toISOString();
+    if (editing){
+      cards.forEach(function(c){ if (c.id === editing && c.text !== text){ c.text = text; c.edited = now; } });
+      store(); status('Note updated'); editing = null;
+      document.getElementById('nge-ed').classList.remove('editing');
+      document.getElementById('nge-cancel').style.display = 'none';
+      ta.value = localStorage.getItem(DRAFT) || '';
+    } else {
+      cards.push({ id: now + Math.random().toString(36).slice(2, 6), created: now, text: text });
+      store(); ta.value = ''; localStorage.removeItem(DRAFT); status('Saved as a card');
+    }
+    render();
+  };
+  document.getElementById('nge-cancel').onclick = stopEdit;
+
+  // Complete all (2026-10-29, the operator): every note has been dealt with, so clear the log
+  document.getElementById('nge-done').onclick = function(){
+    if (!cards.length){ status('No notes to complete'); return; }
+    if (!confirm('Mark all ' + cards.length + (cards.length === 1 ? ' note' : ' notes') + ' complete? This clears the list.')) return;
+    var n = cards.length; cards = []; active = null;
+    if (editing) stopEdit();
+    store(); paint(); render(); status('Completed ' + n + (n === 1 ? ' note' : ' notes'));
+  };
+
+  document.getElementById('nge-all').onclick = function(){
+    if (!cards.length){ status('No saved notes to copy'); return; }
+    copy(heading() + cards.map(asText).join('\n'), this, 'Copied ' + cards.length);
+  };
+
+  // the unsaved draft survives a reload; a card being edited does not need it
+  var t;
+  ta.addEventListener('input', function(){
+    if (editing) return;
+    clearTimeout(t); t = setTimeout(function(){ try { localStorage.setItem(DRAFT, ta.value); } catch(e){} }, 300);
+  });
+  ta.addEventListener('keydown', function(e){
+    if (e.key === 'Tab'){ e.preventDefault(); insert('  '); }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)){ e.preventDefault(); document.getElementById('nge-save').click(); }
+  });
+
+  function insert(s){
+    var a = ta.selectionStart, z = ta.selectionEnd;
+    ta.value = ta.value.slice(0, a) + s + ta.value.slice(z);
+    ta.selectionStart = ta.selectionEnd = a + s.length;
+    ta.dispatchEvent(new Event('input'));
+  }
+
+  function pageOf(el){ for (var i = 0; i < pages.length; i++) if (pages[i].contains(el)) return i + 1; return 0; }
+
+  // ---- Commenting, as in Google Docs and Notion: select text, press Comment, write it beside the text ----
+  var menu = document.getElementById('client-ops-menu'), pop = document.getElementById('client-ops-pop');
+  var ptxt = document.getElementById('client-ops-txt'), pok = document.getElementById('client-ops-ok'), sel = null, menuSec = null;
+  function show(el, on){ el.classList.toggle('show', !!on); }
+  function frameW(){ return frame.getBoundingClientRect().width; }
+  function sectionOf(node){
+    var el = node && (node.nodeType === 1 ? node : node.parentElement); if (!el) return null;
+    for (var i = 0; i < pages.length; i++) if (pages[i].contains(el)) return pages[i];
+    return el.closest('section, header, article, footer, .page') || null;
+  }
+  function labelOf(sec){
+    if (!sec) return '';
+    var i = pages.indexOf(sec), h = sec.querySelector('h1, h2, h3, h4');
+    var t = h ? (h.innerText || h.textContent).replace(/\s+/g, ' ').trim() : '';
+    if (t.length > 70) t = t.slice(0, 67) + '...';
+    return (i >= 0 ? 'p' + (i + 1) : '') + (i >= 0 && t ? ' · ' : '') + t;
+  }
+  function hl(name, list){ if (!win || !win.CSS || !win.CSS.highlights || !win.Highlight) return; var H = win.Highlight;
+    if (list && list.length) win.CSS.highlights.set(name, new (Function.prototype.bind.apply(H, [null].concat(list)))()); else win.CSS.highlights.delete(name); }
+  function paint(){
+    ranges = {};
+    cards.forEach(function(c){ if (c.anchor && c.anchor.type === 'text'){ var r = find(c.anchor); if (r) ranges[c.id] = r; } });
+    hl('client-ops-note', Object.keys(ranges).map(function(k){ return ranges[k]; }));
+    hl('client-ops-act', active && ranges[active] ? [ranges[active]] : []);
+  }
+  // whitespace-tolerant search for the quoted text, inside its own page when the page is known
+  function find(a){
+    var scope = (a.page && pages[a.page - 1]) || doc.body, w = doc.createTreeWalker(scope, 4, { acceptNode: function(n){ return n.parentElement && n.parentElement.closest('script, style, noscript, .client-ops') ? 2 : 1; } });
+    var s = '', map = [], n, sp = true;
+    while ((n = w.nextNode())) { var v = n.nodeValue; for (var i = 0; i < v.length; i++){ var ch = v[i]; if (/\s/.test(ch)){ if (sp) continue; ch = ' '; sp = true; } else sp = false; s += ch; map.push([n, i]); } }
+    var q = a.quote.replace(/\s+/g, ' ').trim(), k = s.indexOf(q);
+    if (k < 0 || !q) return null;
+    var r = doc.createRange(); r.setStart(map[k][0], map[k][1]); var e = map[k + q.length - 1]; r.setEnd(e[0], e[1] + 1); return r;
+  }
+  function place(el, rect, prefer){
+    rect = { left: rect.left * S, top: rect.top * S, bottom: rect.bottom * S, width: (rect.width || 0) * S };
+    var w = el.offsetWidth || 120, h = el.offsetHeight || 32, fw = frameW(), vh = window.innerHeight;
+    var left = Math.max(8, Math.min(prefer === 'pop' ? rect.left : rect.left + rect.width / 2 - w / 2, fw - w - 8));
+    var top = prefer === 'pop' ? rect.bottom + 8 : rect.top - h - 8;
+    if (prefer === 'pop' && top + h > vh - 8) top = Math.max(8, rect.top - h - 8);
+    if (prefer !== 'pop' && top < 8) top = rect.bottom + 8;
+    el.style.left = left + 'px'; el.style.top = top + 'px';
+  }
+  function openPop(anchor, range, sec){
+    pending = { anchor: anchor, range: range, sec: sec };
+    document.getElementById('client-ops-ctx').innerHTML = '<b>' + esc(anchor.label || 'This page') + (anchor.type === 'section' ? ' · whole section' : '') + '</b>' +
+      (anchor.type === 'text' ? esc(anchor.quote.length > 160 ? anchor.quote.slice(0, 157) + '...' : anchor.quote) : '');
+    ptxt.value = ''; pok.disabled = true;
+    show(menu, false); show(pop, true);
+    if (range){ hl('client-ops-pending', [range]); doc.getSelection().removeAllRanges(); }
+    if (sec) sec.classList.add('client-ops-sec-on');
+    reposition(); ptxt.focus();
+  }
+  function closePop(){
+    show(pop, false); hl('client-ops-pending', []);
+    if (pending && pending.sec) pending.sec.classList.remove('client-ops-sec-on');
+    pending = null;
+  }
+  function reposition(){
+    if (!pending) return;
+    var rr = pending.range ? pending.range.getBoundingClientRect() : pending.sec.getBoundingClientRect();
+    if (!pending.range) rr = { left: rr.left + 16, top: Math.max(rr.top, 8), bottom: Math.max(rr.top, 8) + 4, width: 0 };
+    place(pop, rr, 'pop');
+  }
+  function closeMenu(){ show(menu, false); }
+  [].forEach.call(menu.querySelectorAll('button'), function(b){ b.addEventListener('mousedown', function(e){ e.preventDefault(); }); });
+  document.getElementById('client-ops-m-text').onclick = function(){
+    closeMenu(); if (!sel) return;
+    var sec = sectionOf(sel.commonAncestorContainer), i = pages.indexOf(sec);
+    openPop({ type: 'text', quote: sel.toString().replace(/\s+/g, ' ').trim(), page: i >= 0 ? i + 1 : 0, label: labelOf(sec) }, sel, null);
+  };
+  document.getElementById('client-ops-m-sec').onclick = function(){
+    closeMenu(); if (!menuSec) return; var i = pages.indexOf(menuSec);
+    doc.getSelection().removeAllRanges();
+    openPop({ type: 'section', quote: '', page: i >= 0 ? i + 1 : 0, label: labelOf(menuSec) || 'This section' }, null, menuSec);
+  };
+  document.getElementById('client-ops-m-copy').onclick = function(){ closeMenu(); if (sel) navigator.clipboard.writeText(sel.toString()); };
+  ptxt.addEventListener('input', function(){ pok.disabled = !ptxt.value.trim(); });
+  ptxt.addEventListener('keydown', function(e){
+    if (e.key === 'Escape'){ e.preventDefault(); closePop(); }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)){ e.preventDefault(); pok.click(); }
+  });
+  document.getElementById('client-ops-cancel').onclick = closePop;
+  pok.onclick = function(){
+    var text = ptxt.value.trim(); if (!text || !pending) return;
+    var now = new Date().toISOString(), c = { id: now + Math.random().toString(36).slice(2, 6), created: now, text: text, anchor: pending.anchor };
+    cards.push(c); store(); closePop(); active = c.id; paint(); render(); status('Comment saved');
+    var el = list.querySelector('[data-id="' + c.id + '"]'); if (el) el.scrollIntoView({ block: 'nearest' });
+  };
+  function goTo(c){
+    active = c.id; paint(); render();
+    var a = c.anchor, r = ranges[c.id];
+    if (r){ var el = r.startContainer.parentElement; if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+    else if (a && a.type === 'section'){
+      var sec = a.page && pages[a.page - 1];
+      if (!sec) [].some.call(doc.querySelectorAll('section, header, article, footer, .page'), function(x){ if (labelOf(x) === a.label){ sec = x; return true; } });
+      if (sec){ sec.scrollIntoView({ block: 'start', behavior: 'smooth' }); sec.classList.add('client-ops-sec-on'); setTimeout(function(){ sec.classList.remove('client-ops-sec-on'); }, 1600); }
+    }
+  }
+  function wire(){
+    // highlight, right-click, Comment. A right-click with nothing highlighted keeps the browser's own menu.
+    doc.addEventListener('contextmenu', function(e){
+      var s = doc.getSelection();
+      if (!s || s.isCollapsed || !s.rangeCount || !s.toString().trim() || pop.classList.contains('show')) return;
+      e.preventDefault();
+      sel = s.getRangeAt(0).cloneRange(); menuSec = sectionOf(sel.commonAncestorContainer);
+      document.getElementById('client-ops-m-sec').style.display = menuSec ? '' : 'none';
+      show(menu, true);
+      var w = menu.offsetWidth, h = menu.offsetHeight;
+      menu.style.left = Math.min(e.clientX * S, frameW() - w - 8) + 'px';
+      menu.style.top = Math.min(e.clientY * S, window.innerHeight - h - 8) + 'px';
+      document.getElementById('client-ops-m-text').focus();
+    });
+    doc.addEventListener('mousedown', closeMenu);
+    // links work: other pages open in a new tab, links within the page scroll the preview
+    doc.addEventListener('click', function(e){
+      var a = e.target.closest && e.target.closest('a[href]');
+      if (a){ var h = a.getAttribute('href'); if (!/^#/.test(h) && !/^javascript:/i.test(h)){ a.target = '_blank'; a.rel = 'noopener'; } return; }
+      var s = doc.getSelection(); if (s && !s.isCollapsed) return;
+      var pos = doc.caretRangeFromPoint ? doc.caretRangeFromPoint(e.clientX, e.clientY) : (doc.caretPositionFromPoint && (function(p){ if (!p) return null; var r = doc.createRange(); r.setStart(p.offsetNode, p.offset); return r; })(doc.caretPositionFromPoint(e.clientX, e.clientY)));
+      if (!pos) return;
+      // a click on highlighted text brings up its comment in the panel
+      var hit = Object.keys(ranges).filter(function(k){ try { return ranges[k].isPointInRange(pos.startContainer, pos.startOffset); } catch(x){ return false; } })[0];
+      if (hit){ active = hit; paint(); render(); var el = list.querySelector('[data-id="' + hit + '"]'); if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+    });
+    win.addEventListener('scroll', function(){ closeMenu(); reposition(); }, { passive: true });
+    window.addEventListener('resize', reposition);
+  }
+  document.addEventListener('mousedown', function(e){ if (!menu.contains(e.target)) closeMenu(); });
+  document.addEventListener('keydown', function(e){ if (e.key === 'Escape'){ closeMenu(); if (pending) closePop(); } });
+
+  function attach(){
+    if (doc === frame.contentDocument || !frame.contentDocument || !frame.contentDocument.body) return;
+    doc = frame.contentDocument; win = frame.contentWindow;
+    pages = [].slice.call(doc.querySelectorAll('__PAGESEL__'));
+    wire(); paint(); render();
+  }
+  frame.addEventListener('load', attach);
+  attach();
+
+  // Live preview, fully synchronised (2026-11-04; rebuilt 2026-11-15, the operator: "the actual page updates but
+  // /edit does not"). Every 2 s: fetch the page HTML, plus a fingerprint of each same-origin stylesheet,
+  // script and image it uses. The preview is swapped when either differs from what it shows.
+  // - The first fetch is compared with the copy baked in at build time (FNV-1a of its UTF-8 bytes), so a page
+  //   edited after notes-panel ran is shown at once. Before this fix the first fetch became the baseline and
+  //   an /edit page opened after an edit stayed on the old copy for good.
+  // - An asset-only change (CSS, JS, an image replaced under the same name) also swaps, and every swap
+  //   cache-busts the page's own asset URLs so the frame cannot reuse a stale stylesheet.
+  // Scroll position is kept; cards re-find their quotes in paint(). Paused in a hidden tab.
+  var LIVE_URL = __LIVEURL__, LIVE_HEAD = __LIVEHEAD__, BUILD_SIG = __BUILDSIG__;
+  var liveHtml = null, liveAssets = null, liveBusy = false, liveGen = 0;
+  function fnv(str){
+    var b = new TextEncoder().encode(str), h = 0x811c9dc5;
+    for (var i = 0; i < b.length; i++){ h ^= b[i]; h = Math.imul(h, 0x01000193) >>> 0; }
+    return ('0000000' + h.toString(16)).slice(-8);
+  }
+  function assetUrls(txt){
+    var base = new URL(LIVE_URL, location.href), seen = {}, out = [];
+    var rx = /<(?:link\b[^>]*\brel=["']?stylesheet[^>]*\bhref|script\b[^>]*\bsrc|img\b[^>]*\bsrc|source\b[^>]*\bsrc)=["']([^"'>\s]+)/gi, m;
+    while ((m = rx.exec(txt)) && out.length < 60){
+      try { var u = new URL(m[1].replace(/&amp;/g, '&'), base); } catch(e){ continue; }
+      if (u.origin !== location.origin || seen[u.href]) continue;
+      seen[u.href] = 1; out.push({ raw: m[1], url: u.href });
+    }
+    return out;
+  }
+  function fingerprint(a){
+    // HEAD first (ETag / Last-Modified / length); scripts and stylesheets without those are read in full
+    return fetch(a.url, { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' }).then(function(r){
+      var tag = [r.status, r.headers.get('etag'), r.headers.get('last-modified'), r.headers.get('content-length')].join('|');
+      if (r.ok && (r.headers.get('etag') || r.headers.get('last-modified'))) return tag;
+      if (!/\.(css|js|mjs)(\?|$)/i.test(a.url)) return tag;
+      return fetch(a.url, { cache: 'no-store', credentials: 'same-origin' }).then(function(g){ return g.text(); }).then(fnv);
+    }).catch(function(){ return 'err'; });
+  }
+  function bust(txt, list){
+    // add ngv=<n> to the page's own asset URLs so the swapped frame fetches them fresh
+    liveGen++;
+    list.forEach(function(a){
+      var nu = a.raw + (a.raw.indexOf('?') >= 0 ? '&' : '?') + 'ngv=' + liveGen + '-' + Date.now().toString(36);
+      txt = txt.split('"' + a.raw + '"').join('"' + nu + '"').split("'" + a.raw + "'").join("'" + nu + "'");
+    });
+    return txt;
+  }
+  function swapIn(txt, list, why){
+    var m = /<head[^>]*>/i.exec(txt);
+    if (!m) return;
+    txt = bust(txt, list);
+    m = /<head[^>]*>/i.exec(txt);
+    var y = win ? win.scrollY : 0;
+    frame.addEventListener('load', function once(){
+      frame.removeEventListener('load', once);
+      try { frame.contentWindow.scrollTo(0, y); } catch(e){}
+    });
+    doc = null;
+    frame.srcdoc = txt.slice(0, m.index + m[0].length) + LIVE_HEAD + txt.slice(m.index + m[0].length);
+    status(why + ' ' + new Date().toLocaleTimeString('en-AU', { hour:'numeric', minute:'2-digit', second:'2-digit' }).replace(' ', ''));
+  }
+  function liveCheck(){
+    if (liveBusy || document.hidden || !window.fetch || location.protocol === 'file:') return;
+    liveBusy = true;
+    fetch(LIVE_URL, { cache: 'no-store', credentials: 'same-origin' }).then(function(r){
+      return r.ok ? r.text() : null;
+    }).then(function(txt){
+      if (txt == null) return;
+      var list = assetUrls(txt);
+      return Promise.all(list.map(fingerprint)).then(function(fps){
+        var assets = list.map(function(a, i){ return a.url + '=' + fps[i]; }).join('\n');
+        var first = liveHtml === null;
+        var htmlChanged = first ? fnv(txt) !== BUILD_SIG : txt !== liveHtml;
+        var assetsChanged = !first && assets !== liveAssets;
+        liveHtml = txt; liveAssets = assets;
+        if (htmlChanged) swapIn(txt, list, 'Page updated');
+        else if (assetsChanged) swapIn(txt, list, 'Styles or images updated');
+      });
+    }).catch(function(){}).then(function(){ liveBusy = false; });
+  }
+  liveCheck();
+  setInterval(liveCheck, 2000);
+  document.addEventListener('visibilitychange', liveCheck);
+  window.addEventListener('focus', liveCheck);
+
+  // Copy content: the previewed page (never the panel) as Markdown, one <!-- page N --> marker per page
+  var SKIP = { SCRIPT:1, STYLE:1, NOSCRIPT:1, TEMPLATE:1, SVG:1, CANVAS:1, IFRAME:1, BUTTON:1, INPUT:1, SELECT:1, TEXTAREA:1, HEAD:1 };
+  // display:none only: scroll-reveal animations park content at visibility:hidden/opacity 0 until it is seen
+  function hidden(el){ return el.hidden || win.getComputedStyle(el).display === 'none'; }
+  function abs(u){ try { return new URL(u, doc.baseURI).href; } catch(e){ return u; } }
+  function inl(n){
+    if (n.nodeType === 3) return n.nodeValue.replace(/\s+/g, ' ');
+    if (n.nodeType !== 1 || SKIP[n.tagName] || n.id === 'ngedit' || hidden(n)) return '';
+    var t = n.tagName, kids = [].map.call(n.childNodes, inl).join('');
+    if (t === 'BR') return '\n';
+    if (t === 'IMG'){ var src = n.getAttribute('src') || ''; if (!n.alt) return ''; return /^data:/.test(src) ? '[image: ' + n.alt + ']' : '![' + n.alt + '](' + abs(src) + ')'; }
+    var k = kids.trim(); if (!k) return kids;
+    var pad = function(x){ return (/^\s/.test(kids) ? ' ' : '') + x + (/\s$/.test(kids) ? ' ' : ''); };
+    if (t === 'STRONG' || t === 'B') return pad('**' + k + '**');
+    if (t === 'EM' || t === 'I') return pad('*' + k + '*');
+    if (t === 'CODE') return pad('`' + k + '`');
+    if (t === 'A' && n.getAttribute('href') && !/^(#|javascript:)/.test(n.getAttribute('href'))) return pad('[' + k + '](' + abs(n.getAttribute('href')) + ')');
+    return kids;
+  }
+  var BLOCK = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DETAILS|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|SUMMARY|TABLE|UL)$/;
+  function hasBlock(n){ return [].some.call(n.children, function(c){ return BLOCK.test(c.tagName) || (c.tagName !== 'BR' && hasBlock(c) && c.tagName !== 'A'); }); }
+  function cell(c){ return inl(c).replace(/\s+/g, ' ').replace(/\|/g, '\\|').trim(); }
+  function blk(n, out, depth){
+    if (n.nodeType === 3){ var tx = n.nodeValue.replace(/\s+/g, ' ').trim(); if (tx) out.push(tx); return; }
+    if (n.nodeType !== 1 || SKIP[n.tagName] || n.id === 'ngedit' || hidden(n)) return;
+    var t = n.tagName, i;
+    if (pages.indexOf(n) >= 0) out.push('<!-- page ' + (pages.indexOf(n) + 1) + ' -->');
+    if (/^H[1-6]$/.test(t)){ out.push('#'.repeat(+t[1]) + ' ' + inl(n).replace(/\s+/g, ' ').trim()); return; }
+    if (t === 'HR'){ out.push('---'); return; }
+    if (t === 'PRE'){ out.push('```\n' + (n.innerText.trim() ? n.innerText : n.textContent).replace(/\n$/, '') + '\n```'); return; }
+    if (t === 'UL' || t === 'OL'){
+      var lines = [], num = 1;
+      [].forEach.call(n.children, function(li){
+        if (li.tagName !== 'LI' || hidden(li)) return;
+        var own = [].filter.call(li.childNodes, function(c){ return !(c.nodeType === 1 && (c.tagName === 'UL' || c.tagName === 'OL')); }).map(inl).join('').replace(/\s+/g, ' ').trim();
+        lines.push('  '.repeat(depth) + (t === 'OL' ? (num++) + '. ' : '- ') + own);
+        [].forEach.call(li.children, function(c){ if (c.tagName === 'UL' || c.tagName === 'OL'){ var sub = []; blk(c, sub, depth + 1); lines.push(sub.join('\n')); } });
+      });
+      out.push(lines.join('\n')); return;
+    }
+    if (t === 'TABLE'){
+      var rows = [].filter.call(n.querySelectorAll('tr'), function(r){ return !hidden(r); }).map(function(r){ return [].map.call(r.cells, cell); });
+      if (!rows.length) return;
+      var w = Math.max.apply(null, rows.map(function(r){ return r.length; }));
+      rows = rows.map(function(r){ while (r.length < w) r.push(''); return '| ' + r.join(' | ') + ' |'; });
+      rows.splice(1, 0, '|' + ' --- |'.repeat(w));
+      out.push(rows.join('\n')); return;
+    }
+    if (t === 'BLOCKQUOTE'){ var q = []; [].forEach.call(n.childNodes, function(c){ blk(c, q, depth); }); out.push(q.join('\n\n').split('\n').map(function(l){ return '> ' + l; }).join('\n')); return; }
+    if (t === 'IMG'){ var im = inl(n); if (im) out.push(im); return; }
+    if (!hasBlock(n) && t !== 'BODY'){ var s = inl(n).replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').trim(); if (s) out.push(s); return; }
+    [].forEach.call(n.childNodes, function(c){ blk(c, out, depth); });
+  }
+  document.getElementById('nge-content').onclick = function(){
+    if (!doc){ status('The preview is still loading'); return; }
+    var out = []; blk(doc.body, out, 0);
+    var md = out.join('\n\n').replace(/\*\*\*\*/g, '** **').replace(/\n{3,}/g, '\n\n').trim() + '\n';
+    copy('<!-- content of __HOST____URL__ -->\n\n' + md, this, 'Copied');
+  };
+
+  load();
+  ta.value = localStorage.getItem(DRAFT) || '';
+  render();
+  window.ngedit = { cards: function(){ return cards; }, textarea: ta };
+})();
+</script>
+'''
+
+_m = re.search(r'<title[^>]*>(.*?)</title>', raw, re.S | re.I)
+page_title = html.unescape(re.sub(r'\s+', ' ', _m.group(1))).strip() if _m else ''
+page_path = '/' + url.strip('/') + '/' if url.strip('/') else '/'
+header_title = (page_title + ' · ' + page_path) if page_title else page_path
+panel = PANEL.replace('__PAGESEL__', args.pages.replace("'", "\\'")).replace('__HOST__', host).replace('__URL__', url).replace('__SLUG__', slug).replace('__TITLE__', html.escape(header_title)).replace('__PAGE_TITLE_JS__', json.dumps(page_title).replace('</', '<\\/')).replace('__PATH__', page_path.replace("'", "\\'"))
+
+head_i = out.find('<head>')
+if head_i == -1:
+    sys.exit('no <head> in ' + SRC)
+# the base is the page's own public path, so its relative assets load whatever the edit URL looks like
+PAGE_CSS = ('<style id="ngedit-page-css">'
+            ' body, body *{ -webkit-user-select:text !important; user-select:text !important }'
+            ' ::highlight(client-ops-note){ background-color:rgba(250,204,21,.3) }'
+            ' ::highlight(client-ops-act){ background-color:rgba(250,204,21,.55) }'
+            ' ::highlight(client-ops-pending){ background-color:rgba(250,204,21,.45) }'
+            ' .client-ops-sec-on{ outline:2px solid #FACC15 !important; outline-offset:-2px; transition:outline-color .3s }'
+            ' @media print{ .client-ops-sec-on{ outline:none !important } }</style>')
+page_url = '/' + url.strip('/') + '/' if url.strip('/') else '/'
+HEAD_ADD = '<base href="%s"><meta name="robots" content="noindex, nofollow">' % html.escape(page_url) + PAGE_CSS
+out = out[:head_i + 6] + HEAD_ADD + out[head_i + 6:]
+# live preview: the edit page polls the page itself and adds the same head when it swaps a new version in
+_h = 0x811c9dc5
+for _b in raw.encode('utf-8'):
+    _h = ((_h ^ _b) * 0x01000193) & 0xffffffff
+panel = panel.replace('__BUILDSIG__', json.dumps('%08x' % _h)).replace('__LIVEURL__', json.dumps(page_url)).replace('__LIVEHEAD__', json.dumps(HEAD_ADD).replace('</', '<\\/'))
+title = html.escape(page_title or page_path)
+shell = ('<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+         '<meta name="viewport" content="width=device-width, initial-scale=1">'
+         '<meta name="robots" content="noindex, nofollow"><title>Notes: %s</title></head>\n<body>\n'
+         '<iframe id="ngframe" title="Preview of the work" srcdoc="%s"></iframe>\n%s\n</body></html>\n') % (
+         title, html.escape(out, quote=True), panel)
+out = shell
+
+os.makedirs(OUT_DIR, exist_ok=True)
+open(os.path.join(OUT_DIR, 'index.html'), 'w', encoding='utf-8').write(out)
+print('wrote', os.path.join(OUT_DIR, 'index.html'), len(blks), 'text blocks')

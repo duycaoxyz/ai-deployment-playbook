@@ -1,0 +1,195 @@
+#!/usr/bin/env node
+// site-qa: automated QA of a web page before handover. Fleet standard since 2026-11-04.
+// Source: pve:/root/fleet-standard/site-qa/. Deploy only from there.
+//
+//   site-qa URL|DIR|FILE [--out DIR] [--widths 390,768,1440] [--wait MS] [--no-axe] [--json]
+//
+// For each width: a full-page screenshot, horizontal overflow (and the elements causing it),
+// console and page errors, failed requests, third-party hosts (Google-hosted fonts fail: a
+// web-design-standard legal trap), CLS and LCP. axe-core accessibility once, at the widest width
+// (WCAG 2.2 A/AA rules). A DIR or FILE is served on a local port first.
+// Writes OUT/report.md, OUT/report.json and OUT/<width>.png; prints report.md.
+// Exit 0 = pass, 1 = at least one failure, 2 = could not run.
+//
+// Built on playwright-core (Microsoft, Apache-2.0) and axe-core (Deque, MPL-2.0), pinned in
+// /opt/site-qa. Uses the Chrome for Testing that agent-browser installs; the system Chrome is
+// offline inside the LXCs. Free, local, no network calls beyond the page under test.
+'use strict';
+const fs = require('fs'), path = require('path'), http = require('http');
+const LIB = process.env.SITE_QA_LIB || '/opt/site-qa/node_modules';
+const { chromium } = require(path.join(LIB, 'playwright-core'));
+const AXE = fs.readFileSync(path.join(LIB, 'axe-core/axe.min.js'), 'utf8');
+
+function usage(code) {
+  console.error('usage: site-qa URL|DIR|FILE [--out DIR] [--widths 390,768,1440] [--wait MS] [--no-axe] [--json]');
+  process.exit(code);
+}
+const args = process.argv.slice(2);
+const opt = { out: 'site-qa-out', widths: [390, 768, 1440], wait: 800, axe: true, json: false };
+let target = null;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === '-h' || a === '--help') usage(0);
+  else if (a === '--out') opt.out = args[++i];
+  else if (a === '--widths') opt.widths = args[++i].split(',').map(Number).filter(Boolean);
+  else if (a === '--wait') opt.wait = Number(args[++i]);
+  else if (a === '--no-axe') opt.axe = false;
+  else if (a === '--json') opt.json = true;
+  else if (!target) target = a;
+  else usage(2);
+}
+if (!target || !opt.widths.length) usage(2);
+
+function chromePath() {
+  if (process.env.SITE_QA_CHROME) return process.env.SITE_QA_CHROME;
+  const base = '/root/.agent-browser/browsers';
+  const dirs = fs.existsSync(base) ? fs.readdirSync(base).filter(d => d.startsWith('chrome-')).sort() : [];
+  for (const d of dirs.reverse()) {
+    const p = path.join(base, d, 'chrome');
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript',
+  '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.mp4': 'video/mp4', '.pdf': 'application/pdf' };
+
+function serve(root, file) {
+  return new Promise(resolve => {
+    const srv = http.createServer((req, res) => {
+      let p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+      let f = path.join(root, path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
+      if (!f.startsWith(root)) { res.writeHead(403); return res.end(); }
+      if (fs.existsSync(f) && fs.statSync(f).isDirectory()) f = path.join(f, 'index.html');
+      fs.readFile(f, (err, buf) => {
+        if (err) { res.writeHead(404); return res.end('not found'); }
+        res.writeHead(200, { 'content-type': TYPES[path.extname(f).toLowerCase()] || 'application/octet-stream' });
+        res.end(buf);
+      });
+    });
+    srv.listen(0, '127.0.0.1', () => resolve({ srv, url: `http://127.0.0.1:${srv.address().port}/${file || ''}` }));
+  });
+}
+
+// Runs in the page: overflow culprits, CLS and LCP.
+const PAGE_PROBE = () => {
+  const vw = document.documentElement.clientWidth;
+  const sw = document.documentElement.scrollWidth;
+  const culprits = [];
+  if (sw > vw + 1) {
+    for (const el of document.querySelectorAll('body *')) {
+      const r = el.getBoundingClientRect();
+      if (r.width && r.right > vw + 1) {
+        const st = getComputedStyle(el);
+        if (st.position === 'fixed' || st.visibility === 'hidden') continue;
+        let s = el.tagName.toLowerCase();
+        if (el.id) s += '#' + el.id;
+        else if (typeof el.className === 'string' && el.className.trim()) s += '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.');
+        culprits.push(`${s} (right edge ${Math.round(r.right)}px)`);
+        if (culprits.length >= 5) break;
+      }
+    }
+  }
+  return { vw, sw, culprits, cls: window.__qa_cls || 0, lcp: window.__qa_lcp || null };
+};
+const INIT = () => {
+  window.__qa_cls = 0;
+  try {
+    new PerformanceObserver(l => { for (const e of l.getEntries()) if (!e.hadRecentInput) window.__qa_cls += e.value; })
+      .observe({ type: 'layout-shift', buffered: true });
+    new PerformanceObserver(l => { const e = l.getEntries(); if (e.length) window.__qa_lcp = Math.round(e[e.length - 1].startTime); })
+      .observe({ type: 'largest-contentful-paint', buffered: true });
+  } catch (_) {}
+};
+
+(async () => {
+  let url = target, server = null;
+  if (!/^https?:\/\//.test(target)) {
+    const abs = path.resolve(target);
+    if (!fs.existsSync(abs)) { console.error(`site-qa: ${target} is not a URL, directory or file`); process.exit(2); }
+    const isDir = fs.statSync(abs).isDirectory();
+    server = await serve(isDir ? abs : path.dirname(abs), isDir ? '' : path.basename(abs));
+    url = server.url;
+  }
+  const exe = chromePath();
+  if (!exe) { console.error('site-qa: no Chrome for Testing in /root/.agent-browser/browsers (run `agent-browser install`) and SITE_QA_CHROME unset'); process.exit(2); }
+  fs.mkdirSync(opt.out, { recursive: true });
+
+  const browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+  const origin = new URL(url).host;
+  // The same finding at several widths is listed once, with its widths.
+  const found = { fail: new Map(), warn: new Map() };
+  const add = (lvl, msg, w) => { const m = found[lvl]; if (!m.has(msg)) m.set(msg, []); if (w) m.get(msg).push(w); };
+  const report = { url: target, served_as: server ? url : undefined, when: new Date().toISOString(), widths: [], axe: null, fail: [], warn: [] };
+  try {
+    for (const w of opt.widths.slice().sort((a, b) => a - b)) {
+      const ctx = await browser.newContext({ viewport: { width: w, height: w < 600 ? 844 : 900 }, deviceScaleFactor: 1 });
+      await ctx.addInitScript(INIT);
+      const page = await ctx.newPage();
+      const errors = [], failed = [], hosts = new Set();
+      // "Failed to load resource" repeats what failed_requests already lists, so it is dropped here.
+      page.on('console', m => { if (m.type() === 'error' && !m.text().startsWith('Failed to load resource')) errors.push(m.text().slice(0, 200)); });
+      page.on('pageerror', e => errors.push('uncaught: ' + String(e.message || e).slice(0, 200)));
+      page.on('requestfailed', r => failed.push(`${r.failure()?.errorText || 'failed'} ${r.url().slice(0, 150)}`));
+      // Chrome asks for /favicon.ico on its own; a missing one is not a page fault.
+      page.on('response', r => { if (r.status() >= 400 && !/\/favicon\.ico$/.test(new URL(r.url()).pathname)) failed.push(`${r.status()} ${r.url().slice(0, 150)}`); });
+      page.on('request', r => { try { const h = new URL(r.url()).host; if (h && h !== origin) hosts.add(h); } catch (_) {} });
+      let loadErr = null;
+      try { await page.goto(url, { waitUntil: 'networkidle', timeout: 45000 }); }
+      catch (e) { loadErr = String(e.message).split('\n')[0]; }
+      await page.waitForTimeout(opt.wait);
+      const probe = loadErr ? null : await page.evaluate(PAGE_PROBE);
+      const shot = path.join(opt.out, `${w}.png`);
+      await page.screenshot({ path: shot, fullPage: true }).catch(() => {});
+      const r = { width: w, screenshot: shot, load_error: loadErr, overflow_px: probe ? Math.max(0, probe.sw - probe.vw) : null,
+        overflow_by: probe ? probe.culprits : [], console_errors: [...new Set(errors)], failed_requests: [...new Set(failed)],
+        third_party_hosts: [...hosts].sort(), cls: probe ? Number(probe.cls.toFixed(3)) : null, lcp_ms: probe ? probe.lcp : null };
+      report.widths.push(r);
+
+      if (loadErr) add('fail', `page did not load (${loadErr})`, w);
+      if (r.overflow_px > 0) add('fail', `page scrolls sideways by ${r.overflow_px}px` + (r.overflow_by.length ? `; widest: ${r.overflow_by.join(', ')}` : ''), w);
+      r.console_errors.forEach(e => add('fail', `console error: ${e}`, w));
+      r.failed_requests.forEach(e => add('fail', `failed request: ${e}`, w));
+      if (r.cls !== null && r.cls > 0.1) add('warn', `layout shift CLS ${r.cls} (aim for 0.1 or less)`, w);
+      if (r.lcp_ms !== null && r.lcp_ms > 2500) add('warn', `largest paint at ${r.lcp_ms} ms (aim for 2500 or less)`, w);
+
+      if (opt.axe && w === Math.max(...opt.widths) && !loadErr) {
+        await page.addScriptTag({ content: AXE });
+        const res = await page.evaluate(async () => await window.axe.run(document, {
+          runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] }, resultTypes: ['violations'] }));
+        report.axe = res.violations.map(v => ({ id: v.id, impact: v.impact, help: v.help, count: v.nodes.length,
+          example: (v.nodes[0]?.target || []).join(' ').slice(0, 120) }));
+        for (const v of report.axe) {
+          const line = `accessibility: ${v.help} (${v.id}, ${v.count}x, e.g. ${v.example})`;
+          add(v.impact === 'critical' || v.impact === 'serious' ? 'fail' : 'warn', line, null);
+        }
+      }
+      await ctx.close();
+    }
+    const hostsAll = [...new Set(report.widths.flatMap(r => r.third_party_hosts))];
+    const gf = hostsAll.filter(h => /(^|\.)fonts\.(googleapis|gstatic)\.com$/.test(h));
+    if (gf.length) add('fail', `Google-hosted fonts loaded (${gf.join(', ')}): self-host them (web-design-standard launch check)`, null);
+    const other = hostsAll.filter(h => !gf.includes(h));
+    if (other.length) add('warn', `third-party hosts contacted: ${other.join(', ')}`, null);
+    for (const lvl of ['fail', 'warn'])
+      for (const [msg, ws] of found[lvl]) report[lvl].push((ws.length ? `${ws.join(', ')}px: ` : '') + msg);
+  } finally {
+    await browser.close();
+    if (server) server.srv.close();
+  }
+
+  const md = [];
+  md.push(`# site-qa: ${report.fail.length ? 'FAIL' : 'PASS'}`, '', `${target} at ${opt.widths.join(', ')} px, ${report.when.slice(0, 16).replace('T', ' ')} UTC`, '');
+  if (report.fail.length) { md.push(`## Fix (${report.fail.length})`, ''); report.fail.forEach(f => md.push(`- ${f}`)); md.push(''); }
+  if (report.warn.length) { md.push(`## Check (${report.warn.length})`, ''); report.warn.forEach(f => md.push(`- ${f}`)); md.push(''); }
+  md.push('## Screenshots', '', 'Open each one and look at it: a script cannot judge the layout.', '');
+  report.widths.forEach(r => md.push(`- ${r.width}px: ${r.screenshot}` + (r.cls !== null ? ` (CLS ${r.cls}, LCP ${r.lcp_ms ?? '?'} ms)` : '')));
+  md.push('');
+  const mdText = md.join('\n');
+  fs.writeFileSync(path.join(opt.out, 'report.md'), mdText);
+  fs.writeFileSync(path.join(opt.out, 'report.json'), JSON.stringify(report, null, 2));
+  process.stdout.write(opt.json ? JSON.stringify(report, null, 2) + '\n' : mdText);
+  process.exit(report.fail.length ? 1 : 0);
+})().catch(e => { console.error('site-qa: ' + (e.stack || e)); process.exit(2); });
