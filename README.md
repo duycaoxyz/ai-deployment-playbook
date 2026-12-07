@@ -41,7 +41,14 @@ Beyond the standalone Python examples above, the production fleet enforces quali
 
 ## Runnable tools
 
-Zero-dependency Python 3 CLIs used in automated pre-ship checks:
+Sanitized production CLIs used in automated pre-ship checks, evals, and HITL review:
+
+- [`tools/site-qa`](tools/site-qa) — Playwright + axe-core WCAG 2.2 AA, CLS/LCP, mobile horizontal overflow, and 390/768/1440 px full-page screenshot QA.
+- [`tools/rag-eval`](tools/rag-eval) — Golden-set retrieval evaluation harness.
+- [`tools/hermes-eval`](tools/hermes-eval) — End-to-end LLM agent evaluation harness.
+- [`tools/notes-panel`](tools/notes-panel) — Split-screen HITL review and highlight-to-comment panel generator.
+- [`tools/fleet-standard-sync`](tools/fleet-standard-sync) — GitOps drift checker and standard sync CLI.
+- [`tools/prose_lint.py`](tools/prose_lint.py) & [`tools/site_lint.py`](tools/site_lint.py) — Zero-dependency Python 3 prose and UI anti-pattern linters.
 
 ```bash
 # Flag AI writing tells, contrast tics, and announcement lines in docs or HTML

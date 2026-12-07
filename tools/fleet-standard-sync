@@ -9,7 +9,7 @@
 #
 # pve is the only place to edit; the source is a git repo (2026-11-14), commit there. Guest copies at
 # /root/fleet-standard are mirrors, overwritten by every sync (.git, .claude, *.bak-* and __pycache__
-# are not copied). The REA bundle is pushed separately (rea/bin/rea-push-bundle). narrowgate-prod is
+# are not copied). The REA bundle is pushed separately (rea/bin/rea-push-bundle). vm-client-prod is
 # not a fleet guest and is not touched. Write-only guests (machines.json, VM-EXP) get the push and the
 # installers, and pve reads back only exit codes (the operator, 2026-10-17).
 #
