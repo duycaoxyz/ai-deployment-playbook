@@ -30,6 +30,15 @@ cd examples/hybrid_rag_eval && python3 eval_harness.py && python3 -m unittest -v
 cd examples/ask_the_data_fastapi && python3 -m unittest -v test_ask_the_data.py
 ```
 
+## Fleet Eval, HITL Review & GitOps Drift Tooling
+
+Beyond the standalone Python examples above, the production fleet enforces quality and consistency across four automated layers:
+
+- **Evaluation gates (`rag-eval`, `hermes-eval`):** Golden retrieval sets (answerable + unanswerable refusal accuracy) and end-to-end agent tool-use regression checks.
+- **Automated web QA (`site-qa`):** Headless Playwright audit at 390, 768, and 1440 px checking axe-core WCAG 2.2 AA, horizontal overflow, CLS, LCP, console errors, and third-party host leaks.
+- **Human-in-the-loop review (`notes-panel`):** Split-screen highlight-and-comment feedback UI attached to generated pages, decks, and artifacts so reviewers pin timestamped edits directly to source sections.
+- **GitOps drift detection (`fleet-standard-sync`):** Centralised read-only mirror and diff checks keeping skills, standards, and configs synchronized across isolated Proxmox containers.
+
 ## Runnable tools
 
 Zero-dependency Python 3 CLIs used in automated pre-ship checks:
