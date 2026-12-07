@@ -21,6 +21,7 @@ Production-pattern Python examples with zero-dependency `unittest` suites:
 
 - **[`examples/hybrid_rag_eval/`](examples/hybrid_rag_eval/):** SQLite FTS5 + 1024-dim cosine vector search with Reciprocal Rank Fusion, degraded FTS-only fallback, explicit refusal gate, and a golden evaluation harness (`eval_harness.py`).
 - **[`examples/ask_the_data_fastapi/`](examples/ask_the_data_fastapi/):** FastAPI tool-calling telemetry analyst (works with Mistral API, `llama.cpp`, or vLLM via `LLM_BASE_URL`), deterministic Python query tools, anomaly/drift flagging, prompt-injection-tagged external snippets, and per-IP sliding-window rate limiting.
+- **[`examples/data_assurance_pipeline/`](examples/data_assurance_pipeline/):** Audit-ready Bronze -> Silver -> Gold SQLite/SQL medallion pipeline with automated data-readiness gates (null ratio, dead channels, range bounds), PII redaction before LLM calls, and append-only JSONL audit logging.
 
 ```bash
 # Run golden RAG eval gate and unit tests
@@ -28,6 +29,9 @@ cd examples/hybrid_rag_eval && python3 eval_harness.py && python3 -m unittest -v
 
 # Run deterministic telemetry tool and rate-limiter tests
 cd examples/ask_the_data_fastapi && python3 -m unittest -v test_ask_the_data.py
+
+# Run medallion SQL data-readiness, PII redaction, and audit-trail tests
+cd examples/data_assurance_pipeline && python3 -m unittest -v test_pipeline.py
 ```
 
 ## Fleet Eval, HITL Review & GitOps Drift Tooling

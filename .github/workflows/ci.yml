@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Golden RAG Eval Gate and Unit Tests
+        run: |
+          cd examples/hybrid_rag_eval
+          python3 eval_harness.py
+          python3 -m unittest -v test_hybrid_rag.py
+      - name: Run Ask-the-Data Tooling Tests
+        run: |
+          cd examples/ask_the_data_fastapi
+          python3 -m unittest -v test_ask_the_data.py
+          python3 -m py_compile app.py
+      - name: Run Data Assurance & PII Redaction Pipeline Tests
+        run: |
+          cd examples/data_assurance_pipeline
+          python3 -m unittest -v test_pipeline.py
+      - name: Compile Linters
+        run: python3 -m py_compile tools/prose_lint.py tools/site_lint.py
