@@ -8,7 +8,7 @@ URL takes POST {"q": ..., "k": ...} (the field name is --field) and answers
   {"q": "how much do I pay for power", "expect": ["utilities/amber/"]}     a path substring that counts
   {"q": "capital of Peru", "negative": true}                              nothing in the files answers it
 Prints hit@1, hit@4, MRR@10, confident on real questions and on negatives, then every miss.
-Example (xyz): rag-eval http://127.0.0.1:5212/search /root/repos/duycaoxyz/apps/files-index/eval/golden.jsonl
+Example: rag-eval http://127.0.0.1:5212/search ./eval/golden.jsonl
 files-index also has its own eval/eval.py, which scores candidate code on a snapshot before deploy.
 """
 import argparse, json, sys, time, urllib.request

@@ -21,7 +21,7 @@ page's own stylesheets, scripts and images, and swaps in the new version when an
 what it shows, including a page edited after this script ran (2026-11-04, fully synced 2026-11-15).
 Rerun only when the page's structure for --pages changes or this script is updated.
 Commenting (19 Oct 2026, vm-product, the operator): highlight text, right-click, Comment; links work.
-The standard: skill notes-panel-standard. Source: pve:/root/fleet-standard/notes-panel/ (from
+Sanitized HITL review panel CLI (from
 vm-client's ~/inbox/page-edit/make_edit.py, 2026-10-19). Deploy only from there.
 """
 import re, json, argparse, os, sys

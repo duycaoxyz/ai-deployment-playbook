@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // site-qa: automated QA of a web page before handover. Fleet standard since 2026-11-04.
-// Source: pve:/root/fleet-standard/site-qa/. Deploy only from there.
+// Sanitized Playwright + axe-core WCAG 2.2 AA multi-viewport web QA CLI.
 //
 //   site-qa URL|DIR|FILE [--out DIR] [--widths 390,768,1440] [--wait MS] [--no-axe] [--json]
 //
@@ -42,7 +42,7 @@ if (!target || !opt.widths.length) usage(2);
 
 function chromePath() {
   if (process.env.SITE_QA_CHROME) return process.env.SITE_QA_CHROME;
-  const base = '/root/.agent-browser/browsers';
+  const base = process.env.AGENT_BROWSER_DIR || `${process.env.HOME || '/tmp'}/.agent-browser/browsers`;
   const dirs = fs.existsSync(base) ? fs.readdirSync(base).filter(d => d.startsWith('chrome-')).sort() : [];
   for (const d of dirs.reverse()) {
     const p = path.join(base, d, 'chrome');
@@ -114,7 +114,7 @@ const INIT = () => {
     url = server.url;
   }
   const exe = chromePath();
-  if (!exe) { console.error('site-qa: no Chrome for Testing in /root/.agent-browser/browsers (run `agent-browser install`) and SITE_QA_CHROME unset'); process.exit(2); }
+  if (!exe) { console.error('site-qa: no Chrome for Testing in $AGENT_BROWSER_DIR (run `agent-browser install`) and SITE_QA_CHROME unset'); process.exit(2); }
   fs.mkdirSync(opt.out, { recursive: true });
 
   const browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });

@@ -27,7 +27,7 @@ from pathlib import Path
 
 HOST = os.uname().nodename
 DEF_CASES = Path(f"/usr/local/share/hermes-eval/cases/{HOST}.jsonl")
-DEF_OUT = Path("/root/data/hermes-eval")
+DEF_OUT = Path(os.environ.get("HERMES_EVAL_OUT", "/var/lib/hermes-eval"))
 
 
 def load(path):

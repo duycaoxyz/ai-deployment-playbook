@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Push pve:/root/fleet-standard to every guest in machines.json, run every module installer there and
+# Sync a centralized standard tree to every guest in machines.json, run every module installer there and
 # on pve (bin/fleet-standard-install, order in modules.txt), then check the installed files against
 # the source (each module's CHECK file).
 #
@@ -8,7 +8,7 @@
 #   fleet-standard-sync --help     this text
 #
 # pve is the only place to edit; the source is a git repo (2026-11-14), commit there. Guest copies at
-# /root/fleet-standard are mirrors, overwritten by every sync (.git, .claude, *.bak-* and __pycache__
+# /opt/fleet-standard are mirrors, overwritten by every sync (.git, .claude, *.bak-* and __pycache__
 # are not copied). The REA bundle is pushed separately (rea/bin/rea-push-bundle). vm-client-prod is
 # not a fleet guest and is not touched. Write-only guests (machines.json, VM-EXP) get the push and the
 # installers, and pve reads back only exit codes (the operator, 2026-10-17).
@@ -18,9 +18,9 @@
 #   MISSING path    an "exists" line in a CHECK file has no file (fails the run)
 #   EDITED path     a Hermes skill copy differs (warning only: Hermes edits its own skills; merge the
 #                   change into pve before the next sync overwrites it)
-#   STALE mirror    /root/fleet-standard on the guest differs from pve (fails the run)
+#   STALE mirror    /opt/fleet-standard on the guest differs from pve (fails the run)
 set -uo pipefail
-SRC="${FLEET_STANDARD_SRC:-/root/fleet-standard}"   # override only to --check a worktree
+SRC="${FLEET_STANDARD_SRC:-/opt/fleet-standard}"   # override only to --check a worktree
 CHECK=0
 case "${1:-}" in
   '') ;;
@@ -28,8 +28,8 @@ case "${1:-}" in
   -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "fleet-standard-sync: unknown argument '$1' (use --check or --help)" >&2; exit 64 ;;
 esac
-if [ "$CHECK" = 0 ] && [ "$SRC" != /root/fleet-standard ]; then
-  echo "fleet-standard-sync: a full sync deploys /root/fleet-standard only (FLEET_STANDARD_SRC is for --check)" >&2; exit 64
+if [ "$CHECK" = 0 ] && [ "$SRC" != /opt/fleet-standard ]; then
+  echo "fleet-standard-sync: a full sync deploys /opt/fleet-standard only (FLEET_STANDARD_SRC is for --check)" >&2; exit 64
 fi
 [ "$CHECK" = 1 ] || "$SRC/bin/fleet-standard-index" || echo "  INDEX FAILED"
 
@@ -57,12 +57,12 @@ while read -r f want host level; do
 done <<'EOX'
 $EXPECT
 EOX
-if [ -d /root/fleet-standard ] && [ \"\$(hostname)\" != pve ]; then
-  [ \"\$($(mirror_sum /root/fleet-standard))\" = \"$(bash -c "$(mirror_sum "$SRC")")\" ] || { echo '  STALE /root/fleet-standard mirror'; bad=1; }
+if [ -d /opt/fleet-standard ] && [ \"\$(hostname)\" != pve ]; then
+  [ \"\$($(mirror_sum /opt/fleet-standard))\" = \"$(bash -c "$(mirror_sum "$SRC")")\" ] || { echo '  STALE /opt/fleet-standard mirror'; bad=1; }
 fi
 [ \$bad = 0 ] && echo '  consistent'
 "
-INSTALL='/root/fleet-standard/bin/fleet-standard-install'
+INSTALL='/opt/fleet-standard/bin/fleet-standard-install'
 
 run() {  # run <access> <target> <cmd>
   case "$1" in
@@ -72,7 +72,7 @@ run() {  # run <access> <target> <cmd>
   esac
 }
 push_pct() {  # replace the mirror inside a container in one step
-  tar -C /root "${EXCL[@]}" -c fleet-standard | pct exec "$1" -- bash -c 'rm -rf /root/fleet-standard.new && mkdir -p /root/fleet-standard.new && tar -C /root/fleet-standard.new --strip-components=1 -x && rm -rf /root/fleet-standard && mv /root/fleet-standard.new /root/fleet-standard'
+  tar -C /root "${EXCL[@]}" -c fleet-standard | pct exec "$1" -- bash -c 'rm -rf /opt/fleet-standard.new && mkdir -p /opt/fleet-standard.new && tar -C /opt/fleet-standard.new --strip-components=1 -x && rm -rf /opt/fleet-standard && mv /opt/fleet-standard.new /opt/fleet-standard'
 }
 
 machines=$(python3 -c 'import json,sys;[print(m["name"],m["access"],m["target"],int(m.get("write_only",False))) for m in json.load(open(sys.argv[1]))["machines"]]' "$SRC/machines.json")
@@ -89,7 +89,7 @@ while read -r name access target wo <&3; do
   fi
   if [ $CHECK = 0 ]; then
     if [ "$access" = ssh ]; then
-      rsync -a --delete --delete-excluded --checksum "${EXCL[@]}" -e "ssh -o ConnectTimeout=8 -o BatchMode=yes" "$SRC/" "$target:/root/fleet-standard/" || { echo "  SYNC FAILED"; fail=1; summary+=("$name: sync failed"); continue; }
+      rsync -a --delete --delete-excluded --checksum "${EXCL[@]}" -e "ssh -o ConnectTimeout=8 -o BatchMode=yes" "$SRC/" "$target:/opt/fleet-standard/" || { echo "  SYNC FAILED"; fail=1; summary+=("$name: sync failed"); continue; }
     elif [ "$access" = pct ]; then
       push_pct "$target" || { echo "  SYNC FAILED"; fail=1; summary+=("$name: sync failed"); continue; }
     fi
