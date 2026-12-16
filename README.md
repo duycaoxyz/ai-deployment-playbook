@@ -64,6 +64,5 @@ python3 tools/site_lint.py path/to/site/
 
 ## Live Companions
 
-- Live full-stack AI Proof-of-Value workbench: [ai.duycao.xyz/pov/](https://ai.duycao.xyz/pov/)
 - Hardware specs, AU/USD pricing, and 38-model verified benchmarks: [ai.duycao.xyz](https://ai.duycao.xyz)
 - Profile overview: [github.com/duycaoxyz](https://github.com/duycaoxyz)
