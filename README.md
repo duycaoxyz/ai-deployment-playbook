@@ -64,5 +64,7 @@ python3 tools/site_lint.py path/to/site/
 
 ## Live Companions
 
-- Hardware specs, AU/USD pricing, and 38-model verified benchmarks: [ai.duycao.xyz](https://ai.duycao.xyz)
+- Hardware specs, AU/USD pricing, 50-model Artificial Analysis v2 benchmarks, and 12 optimization levers: [ai.duycao.xyz](https://ai.duycao.xyz)
+- Daily-refreshed 191-model Tenstorrent Blackhole `p150a` catalog: [ai.duycao.xyz/tenstorrent/](https://ai.duycao.xyz/tenstorrent/)
+- Standalone single-device Blackhole TTNN port + custom L1 kernels: [muse-glimmer-1.5-p150a](https://github.com/duycaoxyz/muse-glimmer-1.5-p150a)
 - Profile overview: [github.com/duycaoxyz](https://github.com/duycaoxyz)

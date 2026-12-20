@@ -19,12 +19,11 @@ Rules and measured tuning wins for running sovereign, on-premise LLM and media i
 | Radeon AI PRO R9700 thermals | 92 C at 300 W | 86 C at 250 W | Firmware power cap; decode stayed flat at 87.4 tok/s (memory-bandwidth bound) |
 | Coding MoE decode & 115K prefill | 98-100 tok/s (`rdna-boosts`) | 232-244 tok/s (`Strata-rdna3` + DFlash2) | Zero-doorbell `q4_lite` + Heretic-distilled DFlash2 (74% accept), 144.6 tok/s @ 115K, 5,342 tok/s prefill |
 
-## Live dual-card layout (2x RX 7900 XTX, ROCm 7.2.4 `gfx1100`)
+## Live dual-card layout (Phase 0, Dec 2026: Blackhole `p150a` + RX 7900 XTX)
 
-Both cards run independent single-card replicas of `Qwen4-35B-A3B-Heretic` with `V2-DenseOnly:1.5` baked at `Q8_0` (0% refusal, zero runtime LoRA overhead):
-
-- **Card A (OCuLink, `:8080`):** `stew675/llama.cpp` `rdna-boosts` (`97fade1`), `SMX4_L-V2`, 256K unified context, 2 slots, `q8_0` KV cache + Q8_0 vision projector. Measured live: **111-121 tok/s** short and **88.4 tok/s** at 65K (interactive Hermes chat, vision, and guarded overflow).
-- **Card B (USB4, `:8082` + `llm-pool :8085`):** `nicejunjie/Strata-rdna3` (`5a2a4d3`, `q4_lite` + `STRATA_PREFILL_MMQ=ON`) with Heretic-distilled DFlash2 (`--spec 8 --draft-conf 0.35`, `block-input`) and elastic GPU vision (`strata-vision-hip`), 256K `int8` KV, 100% VRAM resident. Measured live: **232-244 tok/s** code, **135-142 tok/s** prose, **144.6 tok/s** at 115K, **5,342 tok/s** prefill at 115K, and **220.2 tok/s** 3-concurrent FIFO aggregate.
+- **Card B (Tenstorrent Blackhole `p150a` 32 GB, TB5/USB4, `:8082` + `llm-pool :8085`):** 1M-context Hermes main brain on bare-metal `tt-lab-qwen4` (`OpenUncensored/Qwen4-35B-A3B-Uncensored`, 120 Tensix tiles, 1M BFP8 KV, MTP <= 262K, 21.1 GB int8 n-gram table, 4 GiB host prefix cache). Measured live at **1350 MHz / 54-60 W / 65 C**: **134.9 tok/s** code, **3,398 tok/s** prefill, **102-107 tok/s** live at **187K context**, and **2,348+ runs / 0 faults**. Standalone custom-kernel TTNN v7 port for `Muse-Glimmer-1.5-30B` + native 5-layer DFlash2 on one `p150a` (`512K` context, fused 36/64/104-core L1 kernels, `156.5 tok/s` peak, `58.0 tok/s` @ 16K, `28.8x` LCP TTFT, zero-overhead GGUF LoRA abliteration): [muse-glimmer-1.5-p150a](https://github.com/duycaoxyz/muse-glimmer-1.5-p150a).
+- **Card A (AMD RX 7900 XTX 24 GB, OCuLink, `:8080` / `:8089` + `llm-pool :8085`):** Boot-enabled multimodal (image + video) and 6-slot continuous-batch coding lane on upstream `ggml-org/llama.cpp` (`e922afc`, ROCm 7.2.4, HIP graphs + MMQ MFMA) serving `AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M` + Meta INT4 DFlash-2 (`n_max=15`) + `mmproj-Q8_0` (`262K` unified `q4_0` KV). Measured live: **74.3 tok/s** 1x code decode (**2.0x** over non-speculative), **109.1 tok/s** 6x aggregate, **919 tok/s** 6K prefill. Swaps on demand to the 8-service `card-c-tools` specialist stack or `comfyui-c`.
+- **Prior dual-RX 7900 XTX ROCm 7.2.4 baseline (kept for reference):** Card A ran `rdna-boosts` (`SMX4_L-V2`, **111-121 tok/s** short, **88.4 tok/s** @ 65K) and Card B ran `Strata-rdna3` (`q4_lite` + Heretic DFlash2 + elastic GPU vision, **232-244 tok/s** code, **144.6 tok/s** @ 115K, **5,342 tok/s** prefill, **220.2 tok/s** 3-conc FIFO agg).
 
 ## Engine diversity and open-silicon roadmap
 
